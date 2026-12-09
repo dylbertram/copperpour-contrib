@@ -3090,10 +3090,11 @@ impl KiCadIpcClient {
             }],
             types: item_types.iter().map(|t| *t as i32).collect(),
         };
-        let Some(any) = self.send_command(&cmd, "kiapi.board.commands.GetConnectedItems")? else {
-            return Ok(Vec::new());
-        };
-        let response: kiapi::common::commands::GetItemsResponse = unpack_any(&any)?;
+        // No reply is not an empty cluster.
+        let response = unpack_required::<kiapi::common::commands::GetItemsResponse>(
+            self.send_command(&cmd, "kiapi.board.commands.GetConnectedItems")?,
+            "GetConnectedItems",
+        )?;
         ensure_item_request_ok(response.status, "connected item retrieval")?;
         Ok(response.items)
     }
