@@ -55,6 +55,10 @@ const LOCKED_TRACK: &str = "fa2fb718-b36f-407e-9eae-59091f3dd1c2";
 const LOCKED_VIA: &str = "75d7c08f-94f1-4131-b32f-152135278086";
 const FLAT_TRACK: &str = "a6c9d48a-4c63-4c0f-96ca-d2807e6fd2e1";
 const FLAT_VIA: &str = "435ec50a-230b-4d28-a3b7-ef795459dbd2";
+/// The three arcs, net ARCS, F.Cu, 0.25 mm wide, in UUID order.
+const ARC_200: &str = "c8b9d2dd-6289-4df1-bab0-94a851fc7e92";
+const ARC_90: &str = "db3f64f1-8d48-495f-9f16-c9b22153f941";
+const ARC_135: &str = "e961c33a-c823-4d2a-84ca-1faa74f8f096";
 /// The board's eight vias, in UUID order.
 const VIAS: [&str; 8] = [
     "396ccf33-8665-426c-aba1-4d97b1a40401",
@@ -287,15 +291,15 @@ async fn a_block_is_one_read_of_its_footprints_vias_and_tracks() {
     assert_eq!(body["unavailable"], json!([]));
     assert_eq!(body["complete"], true);
     assert_eq!(body["source"], "ipc");
-    // One tool call reads the board text, the three kinds in one request,
-    // each of the other nine classes the bounds read lists, generators and
-    // groups, every box in one request, and the board text again: 15
+    // One tool call reads the board text, the four kinds in one request,
+    // each of the other eight classes the bounds read lists, generators and
+    // groups, every box in one request, and the board text again: 14
     // requests. The double refuses generators before they reach this record.
     let sent = scene.sent();
     let count = |name: &str| sent.iter().filter(|sent| *sent == name).count();
-    assert_eq!(sent.len(), 14, "{sent:?}");
+    assert_eq!(sent.len(), 13, "{sent:?}");
     assert_eq!(count("SaveDocumentToString"), 2, "{sent:?}");
-    assert_eq!(count("GetItems"), 11, "{sent:?}");
+    assert_eq!(count("GetItems"), 10, "{sent:?}");
     assert_eq!(count("GetBoundingBox"), 1, "{sent:?}");
     let bytes = serde_json::to_vec(&body).unwrap().len();
     eprintln!(
@@ -392,6 +396,183 @@ async fn a_track_is_its_copper_with_its_width() {
 }
 
 #[tokio::test]
+async fn arcs_are_listed_and_no_longer_counted_as_not_covered() {
+    let scene = Scene::new(Kicad::board()).await;
+    // arc_r2_90 and arc_r4.5_135 lie in this region and nothing else does.
+    let arcs = region([134.5, 94.5, 149.5, 102.0]);
+    let body = scene.query(json!({"region": arcs})).await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_90, ARC_135]);
+    assert_eq!(
+        body["arcs"][0],
+        json!({"uuid": ARC_90, "net": "ARCS", "layer": "F.Cu", "locked": false,
+            "start": {"x": 137.0, "y": 95.0}, "mid": {"x": 136.414214, "y": 96.414214},
+            "end": {"x": 135.0, "y": 97.0}})
+    );
+    assert_eq!(body["not_covered"], json!({}));
+    assert_eq!(body["complete"], true);
+    let body = scene
+        .query(json!({"region": arcs, "kinds": ["arc"], "geometry": true}))
+        .await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_90, ARC_135]);
+    assert_eq!(body["arcs"][0]["width"], 0.25);
+}
+
+#[tokio::test]
+async fn an_arc_is_its_copper_not_its_three_points_or_kicads_box() {
+    let scene = Scene::new(Kicad::board()).await;
+    let arcs = |r: [f64; 4], matching: &str| json!({"region": region(r), "kinds": ["arc"], "match": matching});
+    // arc_r1.2_200 runs from -10° over 200° about (125, 137) mm, radius
+    // 1.2 mm, 0.25 mm wide: its copper spans x 123.675 to 126.325 mm and
+    // y 136.667 to 138.325 mm, past its three points at 0° and 180°. KiCad's
+    // box of it spans (123.55, 136.542) to (126.45, 138.45) mm.
+    // The box of its three points widened by half its width, as KiCad's
+    // window selection holds it, lies inside; its copper does not.
+    let points = [123.69, 136.6, 126.31, 138.4];
+    let body = scene.query(arcs(points, "contained")).await;
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
+    assert_eq!(body["crossing_count"], 1);
+    let body = scene.query(arcs(points, "intersecting")).await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_200]);
+    assert_eq!(body["arcs"][0]["relation"], "crossing");
+    assert_eq!(body["crossing_count"], 1);
+    // Its copper fits 15 µm inside this region; KiCad's box overflows it.
+    let copper = [123.66, 136.65, 126.34, 138.34];
+    let body = scene.query(arcs(copper, "contained")).await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_200]);
+    assert_eq!(body["crossing_count"], 0);
+    // An edge 0.1 mm below its centreline at 90° meets its copper; one
+    // 0.15 mm below meets only KiCad's box.
+    let body = scene
+        .query(arcs([124.0, 138.3, 126.0, 139.0], "intersecting"))
+        .await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_200]);
+    let body = scene
+        .query(arcs([124.0, 138.35, 126.0, 139.0], "intersecting"))
+        .await;
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
+    // Its chords are widened by their 100 nm chord error, so an edge 50 nm
+    // past its copper at 90°, one of their points, still meets it.
+    let body = scene
+        .query(arcs([124.0, 138.32505, 126.0, 139.0], "intersecting"))
+        .await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_200]);
+}
+
+/// Run only on a disposable copy of the fixture board open in pcbnew: it
+/// moves the block of arc_r2_90 and arc_r4.5_135 this query lists with
+/// `transform_pcb_items`, compares their points with pcbnew's own move in
+/// `oracle.json`, takes the move back with one KiCad undo, and never saves.
+/// KICAD_API_SOCKET=... COPPERPOUR_LIVE_TRANSFORM_FIXTURE=... cargo test -p copperpour-core
+/// --locked live_queried_arcs_move_with_their_block -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "requires a disposable copy of the kinds board open in pcbnew and its API socket"]
+async fn live_queried_arcs_move_with_their_block() {
+    let path = std::path::PathBuf::from(
+        std::env::var("COPPERPOUR_LIVE_TRANSFORM_FIXTURE")
+            .expect("name a disposable copy of the kinds board, open in pcbnew"),
+    );
+    let address = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET");
+    let handler = McpHandler::new(crate::tools::ServerConfig {
+        ipc_address: address.clone(),
+        eager_toolsets: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let call = |name: &str, mut args: Value| {
+        args["board"] = json!(path);
+        let message = json!({"jsonrpc": "2.0", "id": 1344, "method": "tools/call",
+            "params": {"name": name, "arguments": args}});
+        let handler = &handler;
+        async move {
+            let result = handler
+                .handle_message(message)
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(result["isError"] != true, "{text}");
+            serde_json::from_str::<Value>(text).unwrap()
+        }
+    };
+    let oracle: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/pcb_item_transform_kicad10/oracle.json"
+    ))
+    .unwrap();
+    let block = region([134.5, 94.5, 149.5, 102.0]);
+    let points = |body: &Value| -> Vec<Vec<[i64; 2]>> {
+        body["arcs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                ["start", "mid", "end"]
+                    .map(|at| {
+                        let nm =
+                            |axis: &str| (row[at][axis].as_f64().unwrap() * 1e6).round() as i64;
+                        [nm("x"), nm("y")]
+                    })
+                    .to_vec()
+            })
+            .collect()
+    };
+    let pcbnew = |case: &str| -> Vec<Vec<[i64; 2]>> {
+        [ARC_90, ARC_135]
+            .iter()
+            .map(|id| {
+                ["start", "mid", "end"]
+                    .map(|at| {
+                        let p = &oracle["cases"][case][id][at];
+                        [p[0].as_i64().unwrap(), p[1].as_i64().unwrap()]
+                    })
+                    .to_vec()
+            })
+            .collect()
+    };
+    let found = call("query_pcb_items", json!({"region": block})).await;
+    assert_eq!(uuids(&found, "arcs"), [ARC_90, ARC_135], "{found}");
+    assert_eq!(points(&found), pcbnew("held"));
+    assert_eq!(
+        (&found["complete"], &found["truncated"]),
+        (&json!(true), &json!(false))
+    );
+    let ids: Vec<String> = ["footprints", "vias", "tracks", "arcs"]
+        .iter()
+        .flat_map(|key| uuids(&found, key))
+        .collect();
+    let (x, y) = (
+        oracle["offset_nm"][0].as_i64().unwrap(),
+        oracle["offset_nm"][1].as_i64().unwrap(),
+    );
+    let args = json!({"uuids": ids, "offset": {"x": nm_to_mm(x), "y": nm_to_mm(y)}});
+    let plan = call("transform_pcb_items", args.clone()).await;
+    let connections = plan["boundary_connections"].to_string();
+    assert!(
+        ids.iter().all(|id| !connections.contains(id.as_str())),
+        "{connections}"
+    );
+    let mut apply = args;
+    apply["dry_run"] = json!(false);
+    apply["expected_plan_revision"] = plan["plan_revision"].clone();
+    call("transform_pcb_items", apply).await;
+    let [x0, y0, x1, y1] = [134.5, 94.5, 149.5, 102.0];
+    let (dx, dy) = (nm_to_mm(x), nm_to_mm(y));
+    let moved = call(
+        "query_pcb_items",
+        json!({"region": region([x0 + dx, y0 + dy, x1 + dx, y1 + dy])}),
+    )
+    .await;
+    KiCadIpcClient::new(address)
+        .run_action("common.Interactive.undo")
+        .unwrap();
+    let undone = call("query_pcb_items", json!({"region": block})).await;
+    assert_eq!(uuids(&moved, "arcs"), [ARC_90, ARC_135], "{moved}");
+    assert_eq!(points(&moved), pcbnew("offset"));
+    assert_eq!(points(&undone), pcbnew("held"));
+}
+
+#[tokio::test]
 async fn a_via_is_the_disc_of_its_largest_pad() {
     let scene = Scene::new(Kicad::board()).await;
     // R1_pad1_via is 0.6 mm at (92.675, 90) mm. A corner 0.225 mm right of
@@ -438,14 +619,21 @@ async fn filters_intersect_and_a_via_matches_each_layer_it_spans() {
     assert_eq!(uuids(&body, "footprints"), Vec::<String>::new());
     assert_eq!(uuids(&body, "vias"), [R1_VIA]);
     assert_eq!(uuids(&body, "tracks"), [R1_TRACK]);
-    // Vias and tracks have no reference.
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
+    let body = scene
+        .query(json!({"region": board, "nets": ["ARCS"]}))
+        .await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_200, ARC_90, ARC_135]);
+    assert_eq!(uuids(&body, "tracks"), Vec::<String>::new());
+    // Vias, tracks and arcs have no reference.
     let body = scene
         .query(json!({"region": board, "references": ["R2"]}))
         .await;
     assert_eq!(uuids(&body, "footprints"), [R2]);
     assert_eq!(uuids(&body, "vias"), Vec::<String>::new());
     assert_eq!(uuids(&body, "tracks"), Vec::<String>::new());
-    // Every via is a through via from F.Cu to B.Cu; every track and
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
+    // Every via is a through via from F.Cu to B.Cu; every track, arc and
     // footprint is on F.Cu.
     let body = scene
         .query(json!({"region": board, "layers": ["B.Cu"]}))
@@ -453,11 +641,17 @@ async fn filters_intersect_and_a_via_matches_each_layer_it_spans() {
     assert_eq!(uuids(&body, "vias"), VIAS);
     assert_eq!(uuids(&body, "footprints"), Vec::<String>::new());
     assert_eq!(uuids(&body, "tracks"), Vec::<String>::new());
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
     let body = scene
-        .query(json!({"region": board, "layers": ["F.Cu"], "kinds": ["track"], "nets": ["NESTED"]}))
+        .query(json!({"region": board, "layers": ["F.Cu"], "kinds": ["track", "arc"], "nets": ["NESTED"]}))
         .await;
     assert_eq!(uuids(&body, "tracks"), [INNER_TRACK, OUTER_TRACK]);
     assert_eq!(uuids(&body, "vias"), Vec::<String>::new());
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
+    let body = scene
+        .query(json!({"region": board, "layers": ["F.Cu"], "kinds": ["arc"]}))
+        .await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_200, ARC_90, ARC_135]);
 }
 
 #[tokio::test]
@@ -522,7 +716,7 @@ async fn a_layer_that_is_not_a_copper_layer_of_the_board_is_refused() {
 }
 
 #[tokio::test]
-async fn rows_come_footprints_by_reference_then_vias_then_tracks() {
+async fn rows_come_footprints_by_reference_then_vias_then_tracks_then_arcs() {
     let scene = Scene::new(Kicad::board()).await;
     let board = region([80.0, 80.0, 162.0, 142.0]);
     // U1's UUID comes before R2's; its reference after.
@@ -531,13 +725,28 @@ async fn rows_come_footprints_by_reference_then_vias_then_tracks() {
         .await;
     assert_eq!(uuids(&body, "footprints"), [R1, R2, U1]);
     assert_eq!(uuids(&body, "vias"), VIAS);
+    assert_eq!(uuids(&body, "arcs"), [ARC_200, ARC_90, ARC_135]);
     let body = scene
         .query(json!({"region": board, "match": "intersecting", "limit": 4}))
         .await;
     assert_eq!(uuids(&body, "footprints"), [R1, R2, U1]);
     assert_eq!(uuids(&body, "vias"), VIAS[..1]);
     assert_eq!(uuids(&body, "tracks"), Vec::<String>::new());
-    assert_eq!((&body["shown"], &body["total"]), (&json!(4), &json!(20)));
+    assert_eq!(uuids(&body, "arcs"), Vec::<String>::new());
+    assert_eq!((&body["shown"], &body["total"]), (&json!(4), &json!(23)));
+    // The U1 block and arc_r2_90 and arc_r4.5_135, whole; a limit cuts the
+    // arcs first.
+    let block = region([121.0, 87.5, 149.5, 102.0]);
+    let body = scene.query(json!({"region": block})).await;
+    assert_eq!(uuids(&body, "arcs"), [ARC_90, ARC_135]);
+    assert_eq!(body["complete"], true, "{body}");
+    let body = scene.query(json!({"region": block, "limit": 4})).await;
+    assert_eq!(uuids(&body, "footprints"), [U1]);
+    assert_eq!(uuids(&body, "vias"), [U1_VIA]);
+    assert_eq!(uuids(&body, "tracks"), [U1_TRACK]);
+    assert_eq!(uuids(&body, "arcs"), [ARC_90]);
+    assert_eq!(body["truncated"], true);
+    assert_eq!(body["complete"], false);
 }
 
 #[tokio::test]
@@ -720,7 +929,7 @@ async fn the_same_query_gives_the_same_answer_and_only_reads() {
     let first = scene.query(args.clone()).await;
     let second = scene.query(args).await;
     assert_eq!(first, second);
-    assert_eq!(first["total"], 3 + 8 + 9);
+    assert_eq!(first["total"], 3 + 8 + 9 + 3);
     let sent = scene.sent();
     assert!(
         sent.iter().all(
@@ -882,7 +1091,7 @@ fn the_handler_checks_the_argument_rules_the_schema_states() {
             "region.x_min",
         ),
         (json!({"region": at, "match": "near"}), "match"),
-        (json!({"region": at, "kinds": ["arc"]}), "kinds[0]"),
+        (json!({"region": at, "kinds": ["zone"]}), "kinds[0]"),
         (json!({"region": at, "kinds": "via"}), "kinds"),
         (json!({"region": at, "nets": [1]}), "nets[0]"),
         (json!({"region": at, "references": [null]}), "references[0]"),
