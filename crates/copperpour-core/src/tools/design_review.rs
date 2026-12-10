@@ -111,7 +111,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "board": { "type": "string", "description": "Path to .kicad_pcb file" },
                     "fab_house": {
                         "type": "string",
-                        "description": "Target manufacturer: 'jlcpcb' (default), 'pcbway', 'oshpark'",
+                        "description": "Target manufacturer, in any case: 'jlcpcb' (default), 'pcbway', 'oshpark'",
                         "default": "jlcpcb"
                     }
                 },
@@ -651,13 +651,7 @@ async fn handle_audit_manufacturing(
 
     let mut findings = Vec::new();
 
-    // Get fab constraints for the target fab house
-    let (min_trace, _min_space, _min_drill, _min_annular) = match fab_house {
-        "jlcpcb" => (0.127, 0.127, 0.3, 0.13), // JLCPCB standard capability
-        "pcbway" => (0.1, 0.1, 0.2, 0.1),
-        "oshpark" => (0.152, 0.152, 0.254, 0.127), // 6mil/6mil
-        _ => (0.15, 0.15, 0.3, 0.13),
-    };
+    let min_trace = crate::fab::profile(fab_house).min_trace_mm;
 
     // Check board outline exists
     let has_edge_cuts = content.contains("Edge.Cuts");
@@ -2706,6 +2700,34 @@ mod review_completion_tests {
                 .unwrap()
                 .contains("has no numeric board.design_settings.rules.min_track_width"),
             "{unset:?}"
+        );
+    }
+
+    /// #1370: the vendor's own spelling gets JLCPCB's limit, not the generic
+    /// 0.15mm.
+    #[tokio::test]
+    async fn the_manufacturing_audit_takes_the_fab_house_in_any_case() {
+        let tmp = TempDir::new().unwrap();
+        let board = tmp.path().join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            include_str!("../../tests/fixtures/netclass_diff_pair_kicad10.kicad_pcb"),
+        )
+        .unwrap();
+        let audit = review_json(
+            handle_audit_manufacturing(
+                &json!({ "board": board, "fab_house": "JLCPCB" }),
+                &test_ctx(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            audit["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("was not compared with JLCPCB capability (0.127mm)"),
+            "{audit}"
         );
     }
 
