@@ -927,6 +927,59 @@ async fn disconnecting_the_first_of_two_same_named_sheet_ports_blocks() {
 }
 
 #[tokio::test]
+async fn cutting_the_bus_between_two_sheet_pins_blocks_unless_bus_labels_join_them() {
+    let handler = handler().await;
+    let before = Sheet::input("sheet_pin_bus_kicad10/sheet_pin_bus.kicad_sch");
+    let after = before.fork();
+    // The middle of the three bus segments from sheet A's pin to sheet B's.
+    let middle = json!({"uuids": ["41dfe442-7646-44e1-8d75-138074a52cab"]});
+    ok(&handler, &after, "batch_delete", middle).await;
+    let result = compare(&handler, &before, &after, &[]).await;
+    assert_verdict(&result, "blocked");
+    // KiCad 10.0.8 then nets R1.1 as /A/D0 and R2.1 as /B/D0 (README).
+    let a = "sheet fbe2be96-fb54-4689-8130-f9db533289b1 pin D[0..1]";
+    let b = "sheet 88802a0b-7549-4e90-a744-48dee2963887 pin D[0..1]";
+    assert_eq!(
+        result["reasons"],
+        json!([format!("the bus of [{b}, {a}] would lose [{a}]")]),
+        "{result}"
+    );
+    // With a D[0..1] label on the bus at each pin, KiCad keeps one net.
+    for sheet in [&before, &after] {
+        for x in [86.36, 121.92] {
+            let label = json!({"net": "D[0..1]", "x": x, "y": 53.34});
+            ok(&handler, sheet, "add_schematic_net_label", label).await;
+        }
+    }
+    assert_verdict(&compare(&handler, &before, &after, &[]).await, "unchanged");
+}
+
+/// As on a middle sheet whose hierarchical label reaches a child sheet pin only
+/// through the bus. KiCad 10.0.8 splits that net when the bus is cut (README).
+#[tokio::test]
+async fn cutting_the_bus_between_a_hierarchical_label_and_a_sheet_pin_blocks() {
+    let handler = handler().await;
+    let before = Sheet::input("sheet_pin_bus_kicad10/sheet_pin_bus.kicad_sch");
+    let label =
+        json!({"net": "UP[0..1]", "label_type": "hierarchical_label", "x": 101.6, "y": 53.34});
+    ok(&handler, &before, "add_schematic_net_label", label).await;
+    // Leave sheet B off the bus, joined to nothing.
+    let right = json!({"uuids": ["ad99c815-8eb8-4f9d-a5dd-6e9d963bfa11"]});
+    ok(&handler, &before, "batch_delete", right).await;
+    let after = before.fork();
+    let left = json!({"uuids": ["dae5f951-6e61-4162-a719-2784fb219bca"]});
+    ok(&handler, &after, "batch_delete", left).await;
+    let result = compare(&handler, &before, &after, &[]).await;
+    assert_verdict(&result, "blocked");
+    let a = "sheet fbe2be96-fb54-4689-8130-f9db533289b1 pin D[0..1]";
+    assert_eq!(
+        result["reasons"],
+        json!([format!("the bus of [label UP[0..1], {a}] would lose [{a}]")]),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn disconnecting_ch1_out_reports_the_lost_sheet_pin() {
     let handler = handler().await;
     let before = Sheet::input("multichannel_mixer.kicad_sch");
