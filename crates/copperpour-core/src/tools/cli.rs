@@ -1299,10 +1299,19 @@ pub async fn run_drc_as_project(
         report
     };
     #[cfg(not(unix))]
-    let mut report =
-        run_drc_in_copied_view(cli, candidate, project_board, rules.as_deref()).await?;
-    report.creepage_skipped = rules.is_some();
-    Ok((report, true))
+    {
+        // Windows checks the candidate alone, as before.
+        let _ = (project_board, rules);
+        Ok((
+            run_drc_checking(cli, candidate, candidate, candidate, false).await?,
+            false,
+        ))
+    }
+    #[cfg(unix)]
+    {
+        report.creepage_skipped = rules.is_some();
+        Ok((report, true))
+    }
 }
 
 /// [`run_drc_as_project`] where symbolic links are not available (#1387):
@@ -1319,6 +1328,7 @@ pub async fn run_drc_as_project(
 /// The directory is removed when the check ends, also when it fails; nothing
 /// in the project is written.
 #[cfg(any(not(unix), test))]
+#[allow(dead_code)]
 async fn run_drc_in_copied_view(
     cli: &str,
     candidate: &Path,
@@ -1361,6 +1371,7 @@ async fn run_drc_in_copied_view(
 }
 
 #[cfg(any(not(unix), test))]
+#[allow(dead_code)]
 fn copy_if_present(from: &Path, to: &Path) -> Result<()> {
     match std::fs::copy(from, to) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -1379,6 +1390,7 @@ fn copy_if_present(from: &Path, to: &Path) -> Result<()> {
 /// without a root schematic copies nothing and gives `None`: the parity
 /// evidence already reports that root as missing.
 #[cfg(any(not(unix), test))]
+#[allow(dead_code)]
 fn copy_schematic_hierarchy(project_board: &Path, view: &Path) -> Result<Option<String>> {
     use crate::tools::sch_hierarchy::{load_saved_hierarchy, SavedHierarchyError};
     use copperpour_sexp::{paths::display_path, SexpNode};
