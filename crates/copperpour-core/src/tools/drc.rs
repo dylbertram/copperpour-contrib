@@ -168,6 +168,13 @@ fn schematic_destination(path: &Path) -> std::io::Result<bool> {
     Ok(!complete)
 }
 
+/// Whether a report at `output` leaves `board`, its same-stem project,
+/// custom-rules and schematic files, and every schematic in place: the check
+/// `run_drc` makes before it starts.
+pub(crate) fn report_destination_is_safe(output: &Path, board: &Path) -> std::io::Result<bool> {
+    Ok(ReportDestination::new(output, board)?.is_some())
+}
+
 struct ReportDestination {
     path: PathBuf,
     resolved: PathBuf,
@@ -194,10 +201,11 @@ impl ReportDestination {
     }
 
     fn is_safe(&self) -> std::io::Result<bool> {
+        // Known inputs first: they are refused without reading them.
         Ok(!output_is_unusable(&self.path, &[])
+            && self.excludes_inputs()?
             && !schematic_destination(&self.path)?
-            && !schematic_destination(&self.resolved)?
-            && self.excludes_inputs()?)
+            && !schematic_destination(&self.resolved)?)
     }
 
     fn excludes_inputs(&self) -> std::io::Result<bool> {
