@@ -2511,12 +2511,33 @@ pub(crate) async fn resave_board(cli: &str, board: &Path) -> Result<()> {
 /// exporter (the pdf/svg wrappers used to repeat the flag per layer, which
 /// KiCAD 10 rejects — #250). DXF differs in output shape only: one file per
 /// requested layer is written into `output_dir` (verified against KiCAD 10.0).
-pub async fn export_dxf(cli: &str, pcb: &Path, output_dir: &Path, layers: &[&str]) -> Result<()> {
-    let output_str = output_dir.to_str().unwrap();
+///
+/// KiCad writes into a fresh staging directory inside `output_dir`, so files
+/// already there are never mistaken for this run's output, and no write
+/// access to the parent is needed. KiCad 10.0.8 skips copper layers the board
+/// does not enable and still exits 0, so an empty result is an error. Returns
+/// the files published into `output_dir`, sorted.
+pub async fn export_dxf(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    layers: &[&str],
+) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(output_dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".copperpour-export-")
+        .tempdir_in(output_dir)
+        .context("failed to create an export staging directory")?;
     let pcb_str = pcb.to_str().unwrap();
     let layers_csv = layers.join(",");
 
-    let mut args: Vec<&str> = vec!["pcb", "export", "dxf", "--output", output_str];
+    let mut args: Vec<&str> = vec![
+        "pcb",
+        "export",
+        "dxf",
+        "--output",
+        staging.path().to_str().unwrap_or(""),
+    ];
     if !layers_csv.is_empty() {
         args.push("--layers");
         args.push(&layers_csv);
@@ -2525,7 +2546,20 @@ pub async fn export_dxf(cli: &str, pcb: &Path, output_dir: &Path, layers: &[&str
     args.push(pcb_str);
 
     run_cli(cli, &args, long_timeout()).await?;
-    Ok(())
+
+    let mut files = Vec::new();
+    let mut entries = tokio::fs::read_dir(staging.path()).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        files.push(entry.path());
+    }
+    if files.is_empty() {
+        anyhow::bail!(
+            "DXF export reported success but wrote no file for layers {layers_csv}; \
+             KiCad skips copper layers the board does not enable"
+        );
+    }
+    files.sort();
+    publish_verified_files(&files, output_dir, "DXF").await
 }
 
 /// KiCAD 10: `pcb export gencad --output <path> <input>`
@@ -2543,6 +2577,9 @@ pub async fn export_gencad(cli: &str, pcb: &Path, output: &Path) -> Result<()> {
 }
 
 /// KiCAD 10: `pcb export ipc2581 --output <path> --units <mm|in> [--compress] <input>`
+///
+/// KiCad 10.0.8 keeps the `output` name; with `--compress` that file is a
+/// zip archive holding `<output stem>.xml` (`DIALOG_EXPORT_2581::GenerateFile`).
 pub async fn export_ipc2581(
     cli: &str,
     pcb: &Path,
@@ -2567,6 +2604,9 @@ pub async fn export_ipc2581(
 
 /// KiCAD 10: `pcb export odb --output <path> --units <mm|in> --compression <mode> <input>`
 /// Compression modes (verified against KiCAD 10.0): `zip`, `none`, `tgz`.
+/// KiCad 10.0.8 writes `zip` and `tgz` as one archive file at `output`, and
+/// `none` as an ODB++ directory tree at `output`
+/// (`DIALOG_EXPORT_ODBPP::GenerateODBPPFiles`).
 pub async fn export_odb(
     cli: &str,
     pcb: &Path,
