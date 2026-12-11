@@ -1,6 +1,7 @@
 use super::plan::ChangedDomain;
 use crate::tools::library_footprint::default_thermal_spoke_angle;
 use anyhow::{Context, Result};
+use copperpour_ipc::builders::field_text;
 use copperpour_ipc::gen::kiapi;
 use copperpour_ipc::transform::rotate_point;
 use kiapi::common::types::{graphic_shape::Geometry, poly_line_node, Angle, Vector2};
@@ -70,8 +71,10 @@ fn compare_domains(
     if current_definition.attributes != updated_definition.attributes
         // KiCad serializes these fields on the placed instance and need not
         // repeat them under the definition.
-        || field_text(&current.datasheet_field) != field_text(&updated.datasheet_field)
-        || field_text(&current.description_field) != field_text(&updated.description_field)
+        || field_text(current.datasheet_field.as_ref())
+            != field_text(updated.datasheet_field.as_ref())
+        || field_text(current.description_field.as_ref())
+            != field_text(updated.description_field.as_ref())
         || normalized_items(current_definition, "Field")?
             != normalized_items(updated_definition, "Field")?
     {
@@ -767,13 +770,4 @@ pub(super) fn normalized_overrides(
         paste.solder_paste_margin.is_some() || paste.solder_paste_margin_ratio.is_some()
     });
     overrides
-}
-
-pub(super) fn field_text(field: &Option<kiapi::board::types::Field>) -> String {
-    field
-        .as_ref()
-        .and_then(|field| field.text.as_ref())
-        .and_then(|text| text.text.as_ref())
-        .map(|text| text.text.clone())
-        .unwrap_or_default()
 }

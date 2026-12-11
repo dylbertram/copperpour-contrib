@@ -1,6 +1,5 @@
 //! Prepare library footprints and build the footprint items the sync sends.
 
-use super::live_board::field_text;
 use super::plan::{
     changed_pad_count, conflict, footprint_conflict, listed, missing_pads, nets_for_pads,
     pad_missing_conflict,
@@ -12,6 +11,7 @@ use super::{
 use crate::tools::library::PadFabricationProperty;
 use crate::tools::library_footprint::{carries_net_ties, CarriedByKiCad};
 use anyhow::{bail, Context, Result};
+use copperpour_ipc::builders::field_text;
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -411,7 +411,7 @@ pub(super) fn apply_symbol_fields(
     if fields.is_empty() {
         return Ok(());
     }
-    let reference = field_text(&footprint.reference_field);
+    let reference = field_text(footprint.reference_field.as_ref()).to_string();
     let position = footprint
         .position
         .with_context(|| format!("footprint {reference} has no position"))?;

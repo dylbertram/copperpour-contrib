@@ -14,8 +14,8 @@ use super::footprints::{
     UnpreparedFootprint,
 };
 use super::live_board::{
-    board_footprint_from_instance, board_symbol_path, field_text, footprint_shapes,
-    not_carried_by_kiid, references_with_open_polygons, zone_net, NotCarried, ZoneNet,
+    board_footprint_from_instance, board_symbol_path, footprint_shapes, not_carried_by_kiid,
+    references_with_open_polygons, zone_net, NotCarried, ZoneNet,
 };
 use super::netlist::{apply_saved_symbol_flags, normalize_symbol_path, parse_exported_netlist};
 use super::plan::{
@@ -27,6 +27,7 @@ use crate::mcp::protocol::{CallToolResult, ToolContent};
 use crate::tools::library::PadFabricationProperty;
 use crate::tools::library_footprint::CarriedByKiCad;
 use crate::tools::ToolContext;
+use copperpour_ipc::builders::field_text;
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -1594,7 +1595,7 @@ impl ServedSync {
                                 item.value.as_slice(),
                             )
                             .unwrap();
-                            !matches!(field_text(&footprint.reference_field).as_str(), "C1" | "R3")
+                            !matches!(field_text(footprint.reference_field.as_ref()), "C1" | "R3")
                         });
                     }
                     return Some(copperpour_ipc::builders::pack_any(
@@ -2632,7 +2633,7 @@ fn sent_sheets(served: &ServedSync) -> Vec<(String, String, String, String)> {
         .iter()
         .map(|footprint| {
             (
-                field_text(&footprint.reference_field),
+                field_text(footprint.reference_field.as_ref()).to_string(),
                 footprint.symbol_sheet_name.clone(),
                 footprint.symbol_sheet_filename.clone(),
                 footprint.symbol_footprint_filters.clone(),
@@ -2784,7 +2785,7 @@ fn held_references(served: &ServedSync) -> Vec<String> {
                 item.value.as_slice(),
             )
             .unwrap();
-            field_text(&footprint.reference_field)
+            field_text(footprint.reference_field.as_ref()).to_string()
         })
         .collect()
 }
