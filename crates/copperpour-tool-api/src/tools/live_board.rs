@@ -243,6 +243,124 @@ fn lock_with(
     }
 }
 
+/// Structured refusal for an unsafe direct-file fallback when KiCad's live
+/// state cannot be ruled out.
+pub fn unsafe_file_fallback(
+    board_path: &std::path::Path,
+    reason: &str,
+    situation: &str,
+) -> crate::mcp::protocol::CallToolResult {
+    crate::mcp::protocol::CallToolResult::error_kind(
+        crate::mcp::error::ToolErrorKind::UnsafeFileFallback {
+            path: board_path.display().to_string(),
+            reason: reason.to_string(),
+        },
+        format!(
+            "{situation} The saved board file may be older than unsaved editor state, so \
+             Copperpour did not modify it. Reopen or recover the board in KiCad, reconcile it, \
+             and save the authoritative state. If KiCad was deliberately closed cleanly, \
+             restart Copperpour only after confirming that the saved file is authoritative."
+        ),
+    )
+}
+
+/// A KiCad sibling lock is persistent evidence that the saved board may not be
+/// authoritative even when this server has never reached the editor.
+pub fn board_lock_refusal(
+    board_path: &std::path::Path,
+) -> Option<crate::mcp::protocol::CallToolResult> {
+    board_lock_refusal_from(board_path, editor_lock(board_path))
+}
+
+pub fn board_lock_refusal_from(
+    board_path: &std::path::Path,
+    observed: EditorLock,
+) -> Option<crate::mcp::protocol::CallToolResult> {
+    match observed {
+        EditorLock::Absent => None,
+        EditorLock::Present(lock_path) => Some(unsafe_file_fallback(
+            board_path,
+            "kicad_lock_present",
+            &format!(
+                "KiCad sibling lock '{}' is present; its contents cannot prove whether an editor \
+                 still owns newer in-memory state.",
+                copperpour_sexp::paths::display_path(&lock_path)
+            ),
+        )),
+        EditorLock::Unreadable(lock_path, error) => Some(unsafe_file_fallback(
+            board_path,
+            "kicad_lock_unreadable",
+            &format!(
+                "KiCad sibling lock '{}' could not be inspected ({error}); its absence cannot be \
+                 established.",
+                copperpour_sexp::paths::display_path(&lock_path)
+            ),
+        )),
+    }
+}
+
+/// Refuse a write to a board's project file while a KiCad program holds the
+/// project (#804).
+pub fn refuse_if_project_locked_by_kicad(
+    project_path: &std::path::Path,
+    what: &str,
+) -> Option<crate::mcp::protocol::CallToolResult> {
+    project_lock_refusal_from(project_path, what, project_lock(project_path))
+}
+
+pub fn project_lock_refusal_from(
+    project_path: &std::path::Path,
+    what: &str,
+    observed: EditorLock,
+) -> Option<crate::mcp::protocol::CallToolResult> {
+    let (reason, situation) = match observed {
+        EditorLock::Absent => return None,
+        EditorLock::Present(lock_path) => (
+            "kicad_project_lock_present",
+            format!(
+                "KiCad's project lock '{}' is present, so a KiCad program holds this project.",
+                copperpour_sexp::paths::display_path(&lock_path)
+            ),
+        ),
+        EditorLock::Unreadable(lock_path, error) => (
+            "kicad_project_lock_unreadable",
+            format!(
+                "KiCad's project lock '{}' could not be inspected ({error}), so a KiCad program \
+                 holding this project cannot be ruled out.",
+                copperpour_sexp::paths::display_path(&lock_path)
+            ),
+        ),
+    };
+    Some(crate::mcp::protocol::CallToolResult::error_kind(
+        crate::mcp::error::ToolErrorKind::UnsafeFileFallback {
+            path: project_path.display().to_string(),
+            reason: reason.to_string(),
+        },
+        format!(
+            "{situation} pcbnew and Eeschema rewrite the project file from their own copy when \
+             they save, so a {what} written to it now would be reverted. Copperpour did not modify \
+             the project file. Close the project in KiCad, or make the change there, and retry. \
+             If no KiCad program has this project open, the lock was left behind by a crash: \
+             delete it and retry."
+        ),
+    ))
+}
+
+/// Replace a project file with `project` only while it still holds `read`,
+/// refusing if KiCad holds the project lock (#153, #804).
+pub fn write_project_if_unchanged(
+    project_path: &std::path::Path,
+    operation: &str,
+    read: &str,
+    project: &serde_json::Value,
+) -> anyhow::Result<Option<crate::mcp::protocol::CallToolResult>> {
+    if let Some(refusal) = refuse_if_project_locked_by_kicad(project_path, "change") {
+        return Ok(Some(refusal));
+    }
+    let next = format!("{}\n", serde_json::to_string_pretty(project)?);
+    crate::tools::replace_if_unchanged(project_path, "project file", operation, read, next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
