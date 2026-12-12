@@ -259,6 +259,233 @@ async fn schematic_analysis_directory_is_invalid_without_a_report() {
     assert!(events.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn get_project_info_refusals_add_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+
+    // Valid KiCad fixture and minimal empty JSON object succeed.
+    let fixture_pro = dir.path().join("multichannel_mixer.kicad_pro");
+    std::fs::write(
+        &fixture_pro,
+        include_bytes!("fixtures/multichannel_mixer.kicad_pro"),
+    )
+    .unwrap();
+    let (is_error, body) =
+        call_tool(&handler, "get_project_info", json!({"path": fixture_pro})).await;
+    assert!(!is_error, "{body}");
+    assert_eq!(body["name"], "multichannel_mixer");
+    assert_eq!(body["project_file_version"], 1);
+
+    let minimal_pro = dir.path().join("minimal.kicad_pro");
+    std::fs::write(&minimal_pro, "{}").unwrap();
+    let (is_error, body) =
+        call_tool(&handler, "get_project_info", json!({"path": minimal_pro})).await;
+    assert!(!is_error, "{body}");
+    assert_eq!(body["name"], "minimal");
+    assert!(body["project_file_version"].is_null());
+
+    // Missing file -> file_not_found, no report captured.
+    let missing = dir.path().join("missing.kicad_pro");
+    let (is_error, body) = call_tool(&handler, "get_project_info", json!({"path": missing})).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "file_not_found", "{body}");
+    assert_eq!(body["error"]["path"], missing.display().to_string());
+    assert_eq!(
+        body["error"]["absolute_path"],
+        missing.display().to_string()
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Project file not found"),
+        "{body}"
+    );
+    assert!(handler.issue_reporter().list_pending().is_empty());
+
+    // Directory paths (direct and via `..`) -> invalid_argument, no report captured.
+    let project_dir = dir.path().join("proj.kicad_pro");
+    std::fs::create_dir(&project_dir).unwrap();
+    for path in [project_dir.clone(), project_dir.join("..")] {
+        let (is_error, body) = call_tool(&handler, "get_project_info", json!({"path": path})).await;
+        let reason = format!(
+            "expected a .kicad_pro project file, got a directory: '{}'",
+            path.display()
+        );
+        assert!(is_error, "{body}");
+        assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
+        assert_eq!(body["error"]["field"], "path", "{body}");
+        assert_eq!(body["error"]["reason"], reason, "{body}");
+        assert_eq!(
+            body["message"],
+            format!("Argument 'path' is invalid: {reason}"),
+            "{body}"
+        );
+        assert!(handler.issue_reporter().list_pending().is_empty());
+    }
+
+    // Non-UTF-8, empty, invalid JSON, and non-object JSON -> malformed_file, no report captured.
+    let cases: [(&str, &[u8], &str); 5] = [
+        ("non_utf8.kicad_pro", &[0xff, 0xfe, 0x00, 0x7b], "UTF-8"),
+        ("empty.kicad_pro", b"", "invalid JSON:"),
+        (
+            "sexp.kicad_pro",
+            b"(kicad_pcb (version 20260206))\n",
+            "invalid JSON:",
+        ),
+        (
+            "array.kicad_pro",
+            b"[]\n",
+            "expected a JSON object at the root",
+        ),
+        (
+            "string.kicad_pro",
+            b"\"not an object\"\n",
+            "expected a JSON object at the root",
+        ),
+    ];
+    for (filename, bytes, expected_reason_part) in cases {
+        let path = dir.path().join(filename);
+        std::fs::write(&path, bytes).unwrap();
+        let (is_error, body) = call_tool(&handler, "get_project_info", json!({"path": path})).await;
+        assert!(is_error, "{filename}: {body}");
+        assert_eq!(
+            body["error"]["kind"], "malformed_file",
+            "{filename}: {body}"
+        );
+        assert_eq!(body["error"]["path"], path.display().to_string());
+        let reason = body["error"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(expected_reason_part),
+            "{filename}: expected '{expected_reason_part}' in '{reason}'"
+        );
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot read project file"),
+            "{filename}: {body}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(handler.issue_reporter().list_pending().is_empty());
+    }
+
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn get_project_info_permission_denied_distinguishes_directory_and_regular_file() {
+    use std::fs::{self, File, Permissions};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(Vec<PathBuf>);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut restore = RestorePermissions(Vec::new());
+
+    let regular_file = dir.path().join("unreadable.kicad_pro");
+    fs::write(&regular_file, "{}").unwrap();
+    fs::set_permissions(&regular_file, Permissions::from_mode(0o000)).unwrap();
+    restore.0.push(regular_file.clone());
+    match File::open(&regular_file) {
+        Ok(_) => {
+            println!("Skipping permission test: mode-000 file remains readable");
+            return;
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+    }
+
+    let locked_dir = dir.path().join("unreadable_dir.kicad_pro");
+    fs::create_dir(&locked_dir).unwrap();
+    fs::set_permissions(&locked_dir, Permissions::from_mode(0o000)).unwrap();
+    restore.0.push(locked_dir.clone());
+    assert_eq!(
+        File::open(&locked_dir).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+
+    let locked_parent = dir.path().join("locked_parent");
+    fs::create_dir(&locked_parent).unwrap();
+    let child_pro = locked_parent.join("child.kicad_pro");
+    fs::write(&child_pro, "{}").unwrap();
+    fs::set_permissions(&locked_parent, Permissions::from_mode(0o000)).unwrap();
+    restore.0.push(locked_parent.clone());
+    assert_eq!(
+        File::open(&child_pro).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+
+    // An unreadable directory is still an invalid_argument refusal and adds no report.
+    let (is_error, body) =
+        call_tool(&handler, "get_project_info", json!({"path": locked_dir})).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
+    assert_eq!(body["error"]["field"], "path", "{body}");
+    assert!(handler.issue_reporter().list_pending().is_empty());
+
+    // An unreadable regular file remains a reportable handler_error naming the path.
+    let (is_error, body) =
+        call_tool(&handler, "get_project_info", json!({"path": regular_file})).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "handler_error", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains(&regular_file.display().to_string()),
+        "{body}"
+    );
+    let pending = handler.issue_reporter().list_pending();
+    assert_eq!(pending.iter().map(|report| report.count).sum::<u32>(), 1);
+    assert_eq!(pending[0].payload.tool.as_deref(), Some("get_project_info"));
+    assert_eq!(
+        pending[0].payload.error_kind.as_deref(),
+        Some("handler_error")
+    );
+
+    // A file under an unreadable parent directory is NOT misreported as file_not_found;
+    // it stays a reportable handler_error.
+    let (is_error, body) =
+        call_tool(&handler, "get_project_info", json!({"path": child_pro})).await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "handler_error", "{body}");
+    let pending = handler.issue_reporter().list_pending();
+    assert_eq!(pending.iter().map(|report| report.count).sum::<u32>(), 2);
+    assert!(pending.iter().all(|report| {
+        report.payload.tool.as_deref() == Some("get_project_info")
+            && report.payload.error_kind.as_deref() == Some("handler_error")
+    }));
+    assert!(events.lock().unwrap().is_empty());
+}
+
 const PLACEMENT_SHEET: &str = include_str!("fixtures/pin_contact_kicad10/pin_contact.kicad_sch");
 
 fn placement_with_fields(reference: &str, fields: Value) -> Value {

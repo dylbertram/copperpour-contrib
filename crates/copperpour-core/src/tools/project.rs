@@ -96,7 +96,9 @@ pub fn tools() -> Vec<ToolDef> {
             "Read project metadata from a .kicad_pro file. Returns the project name, \
              schematic and PCB paths, last modified time, project-file format version, \
              and the generator versions recorded by the sibling design files. The \
-             compatibility kicad_version is null when those siblings disagree.",
+             compatibility kicad_version is null when those siblings disagree. \
+             Refuses missing files as file_not_found, directories as invalid_argument, \
+             and non-UTF-8, invalid JSON, or non-object project files as malformed_file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -525,24 +527,83 @@ async fn handle_save_project(
     .await?
 }
 
+fn is_directory_read_error(path: &Path, error: &std::io::Error) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::IsADirectory => true,
+        // An unreadable directory, or one opened as a file on Windows, can give access denied.
+        std::io::ErrorKind::PermissionDenied => path.is_dir(),
+        _ => false,
+    }
+}
+
+fn malformed_project_file(path: &Path, reason: String) -> CallToolResult {
+    let displayed = copperpour_sexp::paths::display_path(path);
+    let message = format!(
+        "Cannot read project file '{displayed}': {reason}. Ensure the path points to a valid \
+         UTF-8 JSON .kicad_pro file or repair it before retrying."
+    );
+    CallToolResult::error_kind(
+        ToolErrorKind::MalformedFile {
+            path: displayed,
+            reason,
+        },
+        message,
+    )
+}
+
+fn classify_project_read_error(
+    path: &Path,
+    error: std::io::Error,
+) -> anyhow::Result<CallToolResult> {
+    let displayed = copperpour_sexp::paths::display_path(path);
+    if is_directory_read_error(path, &error) {
+        return Ok(invalid_arg(
+            "path",
+            &format!("expected a .kicad_pro project file, got a directory: '{displayed}'"),
+        ));
+    }
+    match error.kind() {
+        std::io::ErrorKind::NotFound => Ok(CallToolResult::error_kind(
+            ToolErrorKind::file_not_found(path),
+            format!(
+                "Project file not found: '{displayed}'. Check the path to the .kicad_pro file and \
+                 retry."
+            ),
+        )),
+        std::io::ErrorKind::InvalidData => Ok(malformed_project_file(path, error.to_string())),
+        _ => {
+            Err(anyhow::Error::new(error)
+                .context(format!("Cannot read project file '{displayed}'")))
+        }
+    }
+}
+
+fn parse_project_file(path: &Path, content: &str) -> Result<serde_json::Value, CallToolResult> {
+    let pro: serde_json::Value = serde_json::from_str(content)
+        .map_err(|error| malformed_project_file(path, format!("invalid JSON: {error}")))?;
+    if !pro.is_object() {
+        return Err(malformed_project_file(
+            path,
+            "expected a JSON object at the root".to_string(),
+        ));
+    }
+    Ok(pro)
+}
+
 async fn handle_get_project_info(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let path = get_path(args, "path")?;
 
-    // Demonstration of the structured-error pattern: returning a FileNotFound
-    // kind lets clients branch (e.g. show a file picker) without string-parsing
-    // the message.
-    if !path.exists() {
-        return Ok(CallToolResult::error_kind(
-            crate::mcp::error::ToolErrorKind::file_not_found(&path),
-            format!("Project file not found: {}", path.display()),
-        ));
-    }
-
-    let content = tokio::fs::read_to_string(&path).await?;
-    let pro: serde_json::Value = serde_json::from_str(&content)?;
+    let content = match tokio::fs::read_to_string(&path).await {
+        Ok(content) => content,
+        Err(error) => return classify_project_read_error(&path, error),
+    };
+    let pro = match parse_project_file(&path, &content) {
+        Ok(pro) => pro,
+        Err(refusal) => return Ok(refusal),
+    };
 
     let dir = path.parent().unwrap_or(&path);
     let stem = path
@@ -946,6 +1007,90 @@ mod tests {
             );
             assert!(reason.contains("root render failed:"), "{reason}");
             assert_eq!(std::fs::read_to_string(path).unwrap(), SCHEMATIC);
+        }
+
+        #[tokio::test]
+        async fn get_project_info_refuses_directory_and_malformed_files() {
+            let dir = tempfile::tempdir().unwrap();
+
+            let dir_result =
+                call(dir.path(), "get_project_info", json!({"path": dir.path()})).await;
+            let dir_body = body(&dir_result);
+            let expected_dir_reason = format!(
+                "expected a .kicad_pro project file, got a directory: '{}'",
+                copperpour_sexp::paths::display_path(dir.path())
+            );
+            assert_eq!(dir_body["error"]["kind"], "invalid_argument", "{dir_body}");
+            assert_eq!(dir_body["error"]["field"], "path", "{dir_body}");
+            assert_eq!(
+                dir_body["error"]["reason"], expected_dir_reason,
+                "{dir_body}"
+            );
+            assert_eq!(
+                dir_body["message"],
+                format!("Argument 'path' is invalid: {expected_dir_reason}"),
+                "{dir_body}"
+            );
+
+            let non_utf8 = dir.path().join("binary.kicad_pro");
+            let raw_bytes = [0xff_u8, 0xfe, 0x00, 0x7b];
+            std::fs::write(&non_utf8, raw_bytes).unwrap();
+            let non_utf8_result =
+                call(dir.path(), "get_project_info", json!({"path": &non_utf8})).await;
+            let non_utf8_body = body(&non_utf8_result);
+            assert_eq!(
+                non_utf8_body["error"]["kind"], "malformed_file",
+                "{non_utf8_body}"
+            );
+            assert_eq!(
+                non_utf8_body["error"]["path"],
+                copperpour_sexp::paths::display_path(&non_utf8),
+                "{non_utf8_body}"
+            );
+            assert!(
+                non_utf8_body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Cannot read project file"),
+                "{non_utf8_body}"
+            );
+            assert_eq!(std::fs::read(&non_utf8).unwrap(), raw_bytes);
+
+            let bad_json = dir.path().join("broken.kicad_pro");
+            std::fs::write(&bad_json, "(kicad_pcb (version 20260206))\n").unwrap();
+            let bad_json_result =
+                call(dir.path(), "get_project_info", json!({"path": &bad_json})).await;
+            let bad_json_body = body(&bad_json_result);
+            assert_eq!(
+                bad_json_body["error"]["kind"], "malformed_file",
+                "{bad_json_body}"
+            );
+            assert_eq!(
+                bad_json_body["error"]["path"],
+                copperpour_sexp::paths::display_path(&bad_json),
+                "{bad_json_body}"
+            );
+            assert!(
+                bad_json_body["error"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("invalid JSON:"),
+                "{bad_json_body}"
+            );
+
+            let non_object = dir.path().join("array.kicad_pro");
+            std::fs::write(&non_object, "[]\n").unwrap();
+            let non_object_result =
+                call(dir.path(), "get_project_info", json!({"path": &non_object})).await;
+            let non_object_body = body(&non_object_result);
+            assert_eq!(
+                non_object_body["error"]["kind"], "malformed_file",
+                "{non_object_body}"
+            );
+            assert_eq!(
+                non_object_body["error"]["reason"], "expected a JSON object at the root",
+                "{non_object_body}"
+            );
         }
     }
 
@@ -1634,6 +1779,93 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["error"]["path"], path_str);
         assert_eq!(body["error"]["absolute_path"], path_str);
+    }
+
+    #[test]
+    fn get_project_info_classifies_read_and_parse_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("demo.kicad_pro");
+        std::fs::write(&file, "{}").unwrap();
+
+        let is_dir = classify_project_read_error(
+            dir.path(),
+            std::io::Error::from(std::io::ErrorKind::IsADirectory),
+        )
+        .expect("IsADirectory is a typed refusal");
+        let is_dir_body = response_json(&is_dir);
+        assert_eq!(is_dir_body["error"]["kind"], "invalid_argument");
+        assert_eq!(is_dir_body["error"]["field"], "path");
+
+        // Windows and mode-000 Unix directories report PermissionDenied when opened as a file.
+        let perm_dir = classify_project_read_error(
+            dir.path(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        )
+        .expect("PermissionDenied on a directory is a typed refusal");
+        let perm_dir_body = response_json(&perm_dir);
+        assert_eq!(perm_dir_body["error"]["kind"], "invalid_argument");
+        assert_eq!(perm_dir_body["error"]["field"], "path");
+
+        // PermissionDenied on a regular file stays an unexpected error for handler_error capture.
+        let perm_file = classify_project_read_error(
+            &file,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
+        )
+        .expect_err("PermissionDenied on a regular file must remain an Err");
+        assert!(
+            perm_file.to_string().contains("Cannot read project file"),
+            "{perm_file:#}"
+        );
+
+        let not_found = classify_project_read_error(
+            &dir.path().join("missing.kicad_pro"),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )
+        .expect("NotFound is a typed refusal");
+        assert_eq!(
+            extract_error_kind(&not_found).as_deref(),
+            Some("file_not_found")
+        );
+
+        let invalid_data = classify_project_read_error(
+            &file,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ),
+        )
+        .expect("InvalidData is a typed refusal");
+        let invalid_data_body = response_json(&invalid_data);
+        assert_eq!(invalid_data_body["error"]["kind"], "malformed_file");
+        assert!(invalid_data_body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("UTF-8"));
+
+        let other =
+            classify_project_read_error(&file, std::io::Error::other("unexpected disk failure"))
+                .expect_err("other I/O errors must remain Err");
+        assert!(
+            other.to_string().contains("Cannot read project file"),
+            "{other:#}"
+        );
+
+        assert!(parse_project_file(&file, "{}").is_ok());
+        let bad_json = parse_project_file(&file, "").expect_err("empty file is malformed");
+        let bad_json_body = response_json(&bad_json);
+        assert_eq!(bad_json_body["error"]["kind"], "malformed_file");
+        assert!(bad_json_body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid JSON:"));
+
+        let non_object = parse_project_file(&file, "[]").expect_err("array root is malformed");
+        let non_object_body = response_json(&non_object);
+        assert_eq!(non_object_body["error"]["kind"], "malformed_file");
+        assert_eq!(
+            non_object_body["error"]["reason"],
+            "expected a JSON object at the root"
+        );
     }
 
     #[tokio::test]
