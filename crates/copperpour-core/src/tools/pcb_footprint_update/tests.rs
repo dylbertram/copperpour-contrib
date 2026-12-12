@@ -1,4 +1,5 @@
 mod board_gate;
+mod c3_metadata;
 mod canonical_rotation;
 mod closing_points;
 mod custom_pads;

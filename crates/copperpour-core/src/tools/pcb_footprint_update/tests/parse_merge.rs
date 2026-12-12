@@ -739,12 +739,17 @@ fn refresh_refuses_an_unrepresentable_layer_before_building_the_update() {
 
 #[test]
 fn parser_rejects_lossy_graphic_and_pad_clauses() {
-    let dashed = LIBRARY_FOOTPRINT.replace(
-        "(stroke (width 0.12) (type solid))",
-        "(stroke (width 0.12) (type dash))",
-    );
-    let error = parse_library_footprint("Test:Socket", &dashed).unwrap_err();
-    assert!(error.to_string().contains("stroke type"), "{error:#}");
+    for bad in ["(type zigzag)", "(type dash extra)"] {
+        let invalid = LIBRARY_FOOTPRINT.replace(
+            "(stroke (width 0.12) (type solid))",
+            &format!("(stroke (width 0.12) {bad})"),
+        );
+        let error = parse_library_footprint("Test:Socket", &invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("stroke type"),
+            "{bad}: {error:#}"
+        );
+    }
 }
 
 /// `(unlocked yes)` is KiCad's "don't keep upright"; the Pico footprints

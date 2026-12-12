@@ -1016,6 +1016,67 @@ pub(crate) fn footprint_zone_connection(
     Ok(connection)
 }
 
+/// A library footprint's own `(clearance m)`, which KiCad's parser reads into
+/// the footprint (`parseFOOTPRINT_unchecked`, 10.0.8), or `None` when it is
+/// absent, or when it is 0 in a file KiCad reads 0 in as inherited. A clause
+/// given twice keeps its last value.
+pub(crate) fn footprint_clearance(
+    root: &SexpNode,
+) -> Result<Option<kiapi::common::types::Distance>> {
+    use super::solder_margins::ZERO_IS_INHERITED;
+    let file_version = super::solder_margins::file_version(root);
+    let mut clearance = None;
+    for child in root.children().unwrap_or_default().iter().skip(2) {
+        if child.head() != Some("clearance") {
+            continue;
+        }
+        let text = match child.children() {
+            Some([_, value]) => value.as_str(),
+            _ => None,
+        }
+        .context("footprint clause 'clearance' must hold exactly one number")?;
+        let mm = text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .with_context(|| {
+                format!("footprint clause 'clearance' has an invalid value '{text}'")
+            })?;
+        if !(mm * 1e6).is_finite() || (mm * 1e6).round().abs() > f64::from(i32::MAX - 10) {
+            bail!("footprint clause 'clearance' is outside KiCad's coordinate range");
+        }
+        let nm = copperpour_ipc::builders::mm_to_nm(mm);
+        clearance = (nm != 0 || file_version > ZERO_IS_INHERITED)
+            .then_some(kiapi::common::types::Distance { value_nm: nm });
+    }
+    Ok(clearance)
+}
+
+/// A library footprint's `(private_layers ...)` set, as sorted unique
+/// `BoardLayer` values matching KiCad's `LSET` serialization. A clause given
+/// twice keeps its last value, as KiCad's parser overwrites the set.
+pub(crate) fn footprint_private_layers(root: &SexpNode) -> Result<Vec<i32>> {
+    let mut layers = BTreeSet::new();
+    for child in root.children().unwrap_or_default().iter().skip(2) {
+        if child.head() != Some("private_layers") {
+            continue;
+        }
+        layers.clear();
+        for arg in child.children().unwrap_or_default().iter().skip(1) {
+            let name = arg
+                .as_str()
+                .context("footprint clause 'private_layers' must hold layer names")?;
+            let layer = copperpour_ipc::builders::try_layer_from_name(name).with_context(|| {
+                format!(
+                    "footprint private_layers layer '{name}' is not a board layer KiCad defines"
+                )
+            })?;
+            layers.insert(layer as i32);
+        }
+    }
+    Ok(layers.into_iter().collect())
+}
+
 /// A library pad's or footprint's own solder mask and paste margins, as
 /// KiCad's parser reads them. Each is `None` when the clause is absent, or
 /// when it is 0 in a file KiCad reads 0 in as inherited.
@@ -1112,20 +1173,25 @@ pub(crate) fn pad_margins(root: &SexpNode, pad_nodes: &[&SexpNode]) -> Result<Ve
         .collect()
 }
 
-/// Give a placed footprint the library footprint's own margins and zone
-/// connection, which KiCad reads from the instance's overrides
-/// (`FOOTPRINT::Deserialize`, 10.0.8).
+/// Give a placed footprint the library footprint's own margins, copper
+/// clearance and zone connection, which KiCad reads from the instance's
+/// overrides (`FOOTPRINT::Deserialize`, 10.0.8).
 pub(crate) fn apply_footprint_overrides(
     footprint: &mut kiapi::board::types::FootprintInstance,
     margins: &SolderMargins,
+    copper_clearance: Option<kiapi::common::types::Distance>,
     zone_connection: Option<kiapi::board::types::ZoneConnectionStyle>,
 ) {
-    if *margins == SolderMargins::default() && zone_connection.is_none() {
+    if *margins == SolderMargins::default()
+        && copper_clearance.is_none()
+        && zone_connection.is_none()
+    {
         return;
     }
     let overrides = footprint.overrides.get_or_insert_with(Default::default);
     overrides.solder_mask = margins.mask_overrides();
     overrides.solder_paste = margins.paste_overrides();
+    overrides.copper_clearance = copper_clearance;
     if let Some(connection) = zone_connection {
         overrides.zone_connection = connection as i32;
     }
@@ -1774,9 +1840,9 @@ fn check_supported_children(
                     )?;
                 }
             }
-            // The footprint's own margins and zone connection, which
-            // placement and the refresh carry.
-            "zone_connect" => {}
+            // The footprint's own margins, clearance, zone connection and
+            // private layers, which placement and the refresh carry.
+            "clearance" | "zone_connect" | "private_layers" => {}
             tag if Margin::ALL
                 .iter()
                 .any(|margin| margin.footprint_tokens().contains(&tag)) => {}
@@ -2130,11 +2196,13 @@ fn check_graphic(
                     match stroke_tag {
                         "width" => {}
                         "type" => {
-                            let stroke_type = stroke_child
-                                .get(1)
-                                .and_then(SexpNode::as_str)
-                                .context("graphic stroke type is missing")?;
-                            if !matches!(stroke_type, "solid" | "default") {
+                            let stroke_type = match stroke_child.children() {
+                                Some([_, value]) => value.as_str(),
+                                _ => None,
+                            }
+                            .context("graphic stroke type is missing")?;
+                            if copperpour_ipc::IpcLineStyle::from_kicad_name(stroke_type).is_none()
+                            {
                                 on_unsupported(
                                     &format!(
                                         "graphic stroke type '{stroke_type}' is not carried by typed placement"
@@ -2884,7 +2952,7 @@ mod tests {
             ),
         ] {
             let mut footprint = kiapi::board::types::FootprintInstance::default();
-            apply_footprint_overrides(&mut footprint, &margins, None);
+            apply_footprint_overrides(&mut footprint, &margins, None, None);
             let overrides = footprint.overrides.unwrap();
             assert_eq!(
                 overrides.solder_mask.is_some(),
@@ -2946,7 +3014,7 @@ mod tests {
                 "{clauses}"
             );
             let mut placed = kiapi::board::types::FootprintInstance::default();
-            apply_footprint_overrides(&mut placed, &SolderMargins::default(), connection);
+            apply_footprint_overrides(&mut placed, &SolderMargins::default(), None, connection);
             assert_eq!(
                 placed.overrides.map(|overrides| overrides.zone_connection),
                 connection.map(|style| style as i32),

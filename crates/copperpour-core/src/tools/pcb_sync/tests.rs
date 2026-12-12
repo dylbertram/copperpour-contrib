@@ -1166,6 +1166,10 @@ enum Readback {
     WithoutPadPins,
     /// What was sent with the footprint's own zone connection inherited.
     WithoutZoneConnection,
+    /// What was sent without the footprint's own copper clearance override.
+    WithoutCopperClearance,
+    /// What was sent without the footprint's private layers.
+    WithoutPrivateLayers,
     /// What was sent without the footprint's rule areas (#1244).
     WithoutRuleAreas,
 }
@@ -2390,6 +2394,28 @@ fn read_back(item: &prost_types::Any, readback: Readback) -> prost_types::Any {
                 .get_or_insert_with(Default::default)
                 .zone_connection =
                 copperpour_ipc::gen::kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32;
+            copperpour_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+        }
+        Readback::WithoutCopperClearance => {
+            let mut footprint =
+                copperpour_ipc::gen::kiapi::board::types::FootprintInstance::decode(
+                    item.value.as_slice(),
+                )
+                .expect("a footprint");
+            if let Some(overrides) = footprint.overrides.as_mut() {
+                overrides.copper_clearance = None;
+            }
+            copperpour_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+        }
+        Readback::WithoutPrivateLayers => {
+            let mut footprint =
+                copperpour_ipc::gen::kiapi::board::types::FootprintInstance::decode(
+                    item.value.as_slice(),
+                )
+                .expect("a footprint");
+            if let Some(definition) = footprint.definition.as_mut() {
+                definition.private_layers.clear();
+            }
             copperpour_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
         }
         Readback::WithoutRuleAreas => {

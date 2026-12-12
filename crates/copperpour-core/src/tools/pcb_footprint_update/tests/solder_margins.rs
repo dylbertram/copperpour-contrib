@@ -250,16 +250,37 @@ fn a_malformed_solder_margin_refuses_the_library_footprint() {
     }
 }
 
-/// The refresh refuses a library footprint with its own clearance, so the
-/// library's, which `reset_clearance_overrides` gives the footprint, is
-/// always none.
+/// #85: a library footprint's own copper clearance is refreshed, not
+/// refused. The footprint keeps its own unless `reset_clearance_overrides`
+/// is set; then it takes the library's 0.2 mm clearance and plans
+/// `clearance_overrides`.
 #[test]
-fn a_library_footprints_own_clearance_is_refused() {
-    let error = parse_library_footprint("Margins:none", SOLDER_MARGINS_CLEARANCE).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "footprint child 'clearance' is not supported by typed library refresh"
-    );
+fn a_library_footprints_own_clearance_is_kept_or_reset() {
+    for reference in ["U1", "U10"] {
+        let (current, kept, domains) =
+            solder_margin_refresh(reference, SOLDER_MARGINS_CLEARANCE, Resets::default());
+        assert!(
+            !domains.contains(&ChangedDomain::ClearanceOverrides),
+            "{reference}"
+        );
+        assert_eq!(kept.overrides, current.overrides, "{reference}");
+
+        let (_, reset, domains) =
+            solder_margin_refresh(reference, SOLDER_MARGINS_CLEARANCE, CLEARANCE);
+        assert!(
+            domains.contains(&ChangedDomain::ClearanceOverrides),
+            "{reference}"
+        );
+        assert_eq!(
+            reset
+                .overrides
+                .unwrap()
+                .copper_clearance
+                .map(|distance| distance.value_nm),
+            Some(200_000),
+            "{reference}"
+        );
+    }
 }
 
 /// #1200: a library footprint's own zone connection is refreshed, not

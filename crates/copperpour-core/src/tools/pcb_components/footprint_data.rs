@@ -980,7 +980,9 @@ struct LibraryFootprintData {
     pad_zones: Vec<crate::tools::library_footprint::PadZoneSettings>,
     pad_margins: Vec<crate::tools::library_footprint::SolderMargins>,
     margins: crate::tools::library_footprint::SolderMargins,
+    copper_clearance: Option<copperpour_ipc::gen::kiapi::common::types::Distance>,
     zone_connection: Option<copperpour_ipc::gen::kiapi::board::types::ZoneConnectionStyle>,
+    private_layers: Vec<i32>,
     points: Vec<crate::tools::library_footprint::LibraryPoint>,
     /// The library's net-tie pad groups, which KiCad's API keeps from
     /// 10.0.1 (#85).
@@ -1051,7 +1053,9 @@ impl PreparedFootprintPlacement {
             pad_zones: crate::tools::library_footprint::pad_zones(&pad_nodes)?,
             pad_margins: crate::tools::library_footprint::pad_margins(&root, &pad_nodes)?,
             margins: crate::tools::library_footprint::SolderMargins::of_footprint(&root)?,
+            copper_clearance: crate::tools::library_footprint::footprint_clearance(&root)?,
             zone_connection: crate::tools::library_footprint::footprint_zone_connection(&root)?,
+            private_layers: crate::tools::library_footprint::footprint_private_layers(&root)?,
             points: crate::tools::library_footprint::points(&root)?,
             net_ties: crate::tools::library_footprint::net_ties(&root)?,
             rule_areas: crate::tools::library_footprint::rule_areas(&root)?,
@@ -1246,6 +1250,7 @@ impl PreparedFootprintPlacement {
         crate::tools::library_footprint::apply_footprint_overrides(
             &mut footprint,
             &library.margins,
+            library.copper_clearance,
             library.zone_connection,
         );
         let position = footprint
@@ -1256,6 +1261,7 @@ impl PreparedFootprintPlacement {
             .as_mut()
             .context("built footprint has no definition")?;
         definition.attributes = Some(library.description_and_keywords.clone());
+        definition.private_layers = library.private_layers.clone();
         definition.items.extend(library.models.iter().map(|model| {
             copperpour_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")
         }));

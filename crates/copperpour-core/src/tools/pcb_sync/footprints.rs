@@ -233,8 +233,12 @@ pub(super) fn prepare_footprint_source(
         crate::tools::library_footprint::pad_margins(&root, &pad_nodes).map_err(unsupported)?;
     let margins =
         crate::tools::library_footprint::SolderMargins::of_footprint(&root).map_err(unsupported)?;
+    let copper_clearance =
+        crate::tools::library_footprint::footprint_clearance(&root).map_err(unsupported)?;
     let zone_connection =
         crate::tools::library_footprint::footprint_zone_connection(&root).map_err(unsupported)?;
+    let private_layers =
+        crate::tools::library_footprint::footprint_private_layers(&root).map_err(unsupported)?;
     let points = crate::tools::library_footprint::points(&root).map_err(unsupported)?;
     let net_ties = crate::tools::library_footprint::net_ties(&root).map_err(unsupported)?;
     let rule_areas = crate::tools::library_footprint::rule_areas(&root).map_err(unsupported)?;
@@ -273,7 +277,9 @@ pub(super) fn prepare_footprint_source(
         pad_zones,
         pad_margins,
         margins,
+        copper_clearance,
         zone_connection,
+        private_layers,
         points,
         net_ties,
         rule_areas,
@@ -299,6 +305,7 @@ fn apply_library_data(
     crate::tools::library_footprint::apply_footprint_overrides(
         footprint,
         &part.margins,
+        part.copper_clearance,
         part.zone_connection,
     );
     let definition = footprint
@@ -306,6 +313,7 @@ fn apply_library_data(
         .as_mut()
         .context("built footprint has no definition")?;
     definition.attributes = Some(part.description_and_keywords.clone());
+    definition.private_layers = part.private_layers.clone();
     definition.items.extend(part.models.iter().map(|model| {
         copperpour_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")
     }));

@@ -66,9 +66,14 @@ pub(super) struct FootprintShape {
     /// Each pad with a pin function or type, by number, sorted (#895).
     pad_pins: Vec<(String, PadPin)>,
     pad_nets: Vec<(String, String)>,
+    /// The footprint's own copper clearance override in nm, `None` when
+    /// inherited.
+    copper_clearance: Option<i64>,
     /// The footprint's own zone connection, an unset one as inherited, as
     /// KiCad reads it (`FromProtoEnum<ZONE_CONNECTION>`).
     zone_connection: i32,
+    /// The footprint's private layers, sorted and deduplicated as `LSET`.
+    private_layers: Vec<i32>,
     /// Number of reference points on the footprint.
     reference_points: usize,
     /// Its rule areas as the refresh compares them, sorted (#1244); `None`
@@ -235,6 +240,11 @@ fn footprint_shape_rows<'a>(
             attributes: AttributeSet::of(footprint.attributes.as_ref()),
             sheet: SymbolSheet::of(&footprint),
             symbol_path: board_symbol_path(footprint.symbol_path.as_ref()),
+            copper_clearance: footprint
+                .overrides
+                .as_ref()
+                .and_then(|o| o.copper_clearance)
+                .map(|d| d.value_nm),
             zone_connection: match footprint.overrides.as_ref().map(|o| o.zone_connection) {
                 Some(connection)
                     if connection
@@ -243,6 +253,12 @@ fn footprint_shape_rows<'a>(
                     connection
                 }
                 _ => kiapi::board::types::ZoneConnectionStyle::ZcsInherited as i32,
+            },
+            private_layers: {
+                let mut layers = definition.private_layers.clone();
+                layers.sort_unstable();
+                layers.dedup();
+                layers
             },
             ..Default::default()
         };
@@ -491,6 +507,12 @@ pub(super) fn verify_board_matches_what_was_sent<'a>(
                 want.pad_nets, got.pad_nets
             ));
         }
+        if got.copper_clearance != want.copper_clearance {
+            suspicious.push(format!(
+                "{reference}: sent footprint copper clearance {:?} nm, board now has {:?} nm",
+                want.copper_clearance, got.copper_clearance
+            ));
+        }
         if got.zone_connection != want.zone_connection {
             let name = |connection| {
                 copperpour_ipc::gen::kiapi::board::types::ZoneConnectionStyle::try_from(connection)
@@ -500,6 +522,12 @@ pub(super) fn verify_board_matches_what_was_sent<'a>(
                 "{reference}: sent footprint zone connection {}, board now has {}",
                 name(want.zone_connection),
                 name(got.zone_connection)
+            ));
+        }
+        if got.private_layers != want.private_layers {
+            suspicious.push(format!(
+                "{reference}: sent footprint private layers {:?}, board now has {:?}",
+                want.private_layers, got.private_layers
             ));
         }
         if got.reference_points != want.reference_points {

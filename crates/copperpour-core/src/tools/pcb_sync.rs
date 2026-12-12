@@ -729,8 +729,12 @@ struct PreparedFootprint {
     pad_margins: Vec<super::library_footprint::SolderMargins>,
     /// The footprint's own solder mask and paste margins.
     margins: super::library_footprint::SolderMargins,
+    /// The footprint's own copper clearance override, `None` when inherited.
+    copper_clearance: Option<copperpour_ipc::gen::kiapi::common::types::Distance>,
     /// The footprint's own zone connection, `None` without the clause.
     zone_connection: Option<copperpour_ipc::gen::kiapi::board::types::ZoneConnectionStyle>,
+    /// The footprint's private layers, sorted as KiCad serializes `LSET`.
+    private_layers: Vec<i32>,
     /// Reference points declared in the library footprint.
     points: Vec<super::library_footprint::LibraryPoint>,
     /// The library's net-tie pad groups, which KiCad's API keeps from 10.0.1

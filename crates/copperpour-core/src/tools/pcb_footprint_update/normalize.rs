@@ -68,6 +68,8 @@ fn compare_domains(
         changed.insert(ChangedDomain::Models);
     }
     if current_definition.attributes != updated_definition.attributes
+        || normalized_private_layers(&current_definition.private_layers)
+            != normalized_private_layers(&updated_definition.private_layers)
         // KiCad serializes these fields on the placed instance and need not
         // repeat them under the definition.
         || field_text(&current.datasheet_field) != field_text(&updated.datasheet_field)
@@ -767,6 +769,13 @@ pub(super) fn normalized_overrides(
         paste.solder_paste_margin.is_some() || paste.solder_paste_margin_ratio.is_some()
     });
     overrides
+}
+
+pub(super) fn normalized_private_layers(layers: &[i32]) -> Vec<i32> {
+    let mut normalized = layers.to_vec();
+    normalized.sort_unstable();
+    normalized.dedup();
+    normalized
 }
 
 pub(super) fn field_text(field: &Option<kiapi::board::types::Field>) -> String {

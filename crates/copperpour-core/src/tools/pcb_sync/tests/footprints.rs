@@ -4124,6 +4124,73 @@ async fn the_readback_names_a_footprint_zone_connection_the_board_did_not_keep()
     );
 }
 
+/// #85: a board that lost an added footprint's own copper clearance is named
+/// in `board_readback_differs`, and the outcome is `partial`.
+#[tokio::test]
+async fn the_readback_names_a_footprint_clearance_the_board_did_not_keep() {
+    let served = ServedSync::reading_back(Readback::WithoutCopperClearance).await;
+    margins_library(
+        &served,
+        &[(
+            "Clearance",
+            include_str!("../../../../tests/fixtures/issue_85_c3_clearance.kicad_mod"),
+        )],
+    );
+    let applied = served
+        .apply(&exported_netlist(&[
+            ("U1", "Margins:Clearance", &["1", "2"]),
+            ("C1", STOCK_0603, &["1", "2"]),
+        ]))
+        .await;
+    assert_eq!(applied["outcome"]["status"], "partial", "{applied:#}");
+    assert_eq!(applied["coverage"]["footprints_added"]["planned"], 2);
+    assert_eq!(applied["coverage"]["footprints_added"]["applied"], 1);
+    let diagnostics = applied["diagnostics"].as_array().unwrap();
+    let diff = diagnostics
+        .iter()
+        .find(|d| d["code"] == "board_readback_differs")
+        .unwrap_or_else(|| panic!("expected board_readback_differs in {applied:#}"));
+    let message = diff["message"].as_str().unwrap();
+    assert!(
+        message
+            .contains("U1: sent footprint copper clearance Some(200000) nm, board now has None nm"),
+        "{applied:#}"
+    );
+}
+
+/// #85: a board that lost an added footprint's private layers is named in
+/// `board_readback_differs`, and the outcome is `partial`.
+#[tokio::test]
+async fn the_readback_names_footprint_private_layers_the_board_did_not_keep() {
+    let served = ServedSync::reading_back(Readback::WithoutPrivateLayers).await;
+    margins_library(
+        &served,
+        &[(
+            "Relay",
+            include_str!("../../../../tests/fixtures/issue_85_c3_private_layers.kicad_mod"),
+        )],
+    );
+    let applied = served
+        .apply(&exported_netlist(&[
+            ("K1", "Margins:Relay", &["11", "12"]),
+            ("C1", STOCK_0603, &["1", "2"]),
+        ]))
+        .await;
+    assert_eq!(applied["outcome"]["status"], "partial", "{applied:#}");
+    assert_eq!(applied["coverage"]["footprints_added"]["planned"], 2);
+    assert_eq!(applied["coverage"]["footprints_added"]["applied"], 1);
+    let diagnostics = applied["diagnostics"].as_array().unwrap();
+    let diff = diagnostics
+        .iter()
+        .find(|d| d["code"] == "board_readback_differs")
+        .unwrap_or_else(|| panic!("expected board_readback_differs in {applied:#}"));
+    let message = diff["message"].as_str().unwrap();
+    assert!(
+        message.contains("K1: sent footprint private layers [58], board now has []"),
+        "{applied:#}"
+    );
+}
+
 /// The stock libraries carry no such value: a footprint whose own
 /// `zone_connect` is not a connection KiCad defines is skipped and named,
 /// as a malformed pad `zone_connect` is, and only the other part is
