@@ -47,9 +47,15 @@ pub(super) async fn handle_import_svg_logo(
     let layer_ipc = layer.clone();
     let placed_ipc = placed.clone();
     let ipc_attempt = attempt_ipc_write(ctx, &board_path, "SVG logo", move |c| {
-        let shape = builders::board_polygon(&layer_ipc, 0.0, true, &placed_ipc);
-        let any = builders::pack_any(&shape, "kiapi.board.types.BoardGraphicShape");
-        c.create_items(vec![any]).map(|_| ())
+        let items = placed_ipc
+            .iter()
+            .map(|polygon| {
+                let shape =
+                    builders::board_polygon(&layer_ipc, 0.0, true, std::slice::from_ref(polygon));
+                builders::pack_any(&shape, "kiapi.board.types.BoardGraphicShape")
+            })
+            .collect();
+        c.create_items(items)
     })
     .await?;
     if let BoardWrite::Refused(err) = ipc_attempt {
