@@ -36,8 +36,18 @@ read-only serving-build, installation, KiCad, and IPC evidence returned by
 `crates/copperpour-tool-api/src/tools/mod.rs` owns the shared `ToolDef`,
 `ToolContext`, `ServerConfig`, and argument, path, and library helpers. Core ties
 its context and tool definitions to its concrete router, so its public fields
-and `tool!` callbacks still use the original core types. Domain handlers live
-in the other files under `crates/copperpour-core/src/tools`.
+and `tool!` callbacks still use the original core types. The workspace-private
+crates under `crates/` compile the handlers by area:
+
+- `copperpour-tools-library` owns symbol, footprint and 3D model tools.
+- `copperpour-routing` owns route planning and external router integration.
+- `copperpour-tools-schematic` owns schematic editing, analysis and export.
+- `copperpour-tools-pcb` owns board editing, placement, routing tools,
+  verification and board export.
+- `copperpour-tools-fab` owns manufacturing, cost estimates and the parts catalog.
+- `copperpour-tools-design` combines these areas for projects, templates, design
+  review, editor navigation, configuration and integrations. Core registers its
+  `update_pcb_from_schematic` alongside the other `sch_export` tools.
 
 Tool handlers in `src/tools` delegate vendor and external program logic to
 domain modules.
@@ -51,7 +61,8 @@ domain modules.
   designator checks) and its catalog part pricing. The `manufacturing` handlers
   read the profile instead of naming a fab house.
 - `copperpour-tools-fab/src/sourcing/catalog` builds the local JLCPCB
-  parts database from the feed and queries it. In core, `sourcing/lcsc_api` and
+  parts database from the feed and queries it. In `copperpour-tools-design`,
+  `sourcing/lcsc_api` and
   `sourcing/easyeda` reach the LCSC product API and the EasyEDA component API.
   `LcscCatalog` is the one way a tool reads the local catalog, so every tool
   finds it in the same place and reports a missing or unreadable one alike.

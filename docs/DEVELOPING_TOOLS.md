@@ -20,8 +20,9 @@ transport because KiCad may already hold or have changed the target document.
 
 ## Define And Implement The Tool
 
-1. Add the definition to the related `tools()` vector under
-   `crates/copperpour-core/src/tools`.
+1. Add the definition to the related `tools()` vector in the
+   [domain crate](ARCHITECTURE.md#static-boundaries). The matching module in
+   `copperpour-core/src/tools` exposes the definitions to the full registry.
 2. Implement the handler near related handlers and reuse their target checks and
    response conventions.
 3. Use valid Draft 2020-12 JSON Schema, list every required field, declare

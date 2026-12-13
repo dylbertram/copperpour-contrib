@@ -1,12 +1,12 @@
-#[cfg(feature = "freerouting")]
+#[cfg(all(test, feature = "freerouting"))]
 pub(crate) use copperpour_routing::autorouting;
 pub use copperpour_tool_api::app_dirs;
 pub use copperpour_tool_api::config_resolution;
 #[cfg(test)]
 mod core_contract_tests;
 pub use copperpour_tool_api::design_hash;
-pub(crate) use copperpour_tools_fab::fab;
 pub mod guidance;
+#[cfg(test)]
 pub(crate) use copperpour_tool_api::hex;
 pub mod issue_reporting;
 pub mod kicad_install {
@@ -22,7 +22,7 @@ pub use copperpour_tool_api::outcome;
 pub use copperpour_tool_api::progress;
 pub mod router;
 pub(crate) mod runtime_info;
-pub(crate) mod sourcing;
+pub(crate) use copperpour_tools_fab::sourcing;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tools;
