@@ -3,12 +3,14 @@
 //! wire, and the issue's X1 case in `wire_through_symbol_kicad10.kicad_sch`.
 
 use super::request;
-use crate::{mcp::handler::McpHandler, tools::ServerConfig};
+use crate::tools::ServerConfig;
 use copperpour_sexp::schematic::{extract_wires, Wire};
 use serde_json::{json, Value};
 
-const SHEET: &str = include_str!("../../../copperpour-core/tests/fixtures/wire_pin_text_kicad10.kicad_sch");
-const X1_SHEET: &str = include_str!("../../../copperpour-core/tests/fixtures/wire_through_symbol_kicad10.kicad_sch");
+const SHEET: &str =
+    include_str!("../../../copperpour-core/tests/fixtures/wire_pin_text_kicad10.kicad_sch");
+const X1_SHEET: &str =
+    include_str!("../../../copperpour-core/tests/fixtures/wire_through_symbol_kicad10.kicad_sch");
 
 /// Call a `sch_readability` tool on a temporary copy of `source` through the
 /// served `tools/call` path, and check that the call left the file as it was.

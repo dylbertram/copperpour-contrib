@@ -123,7 +123,7 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{mcp::handler::McpHandler, tools::ServerConfig};
+    use crate::tools::ServerConfig;
 
     async fn assert_readability_route(name: &str) {
         let handler = crate::test_handler(ServerConfig::default()).await.unwrap();
@@ -160,9 +160,11 @@ mod tests {
 
     #[tokio::test]
     async fn overlap_recovery_names_the_new_toolset() {
-        assert!(crate::tools::sch_analysis::tools()
-            .iter()
-            .all(|tool| tool.name != "check_schematic_overlaps"));
+        assert!(
+            crate::tools::sch_analysis::tools::<crate::tools::Standalone>()
+                .iter()
+                .all(|tool| tool.name != "check_schematic_overlaps")
+        );
         assert_readability_route("check_schematic_overlaps").await;
     }
 
@@ -188,9 +190,11 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_belongs_to_readability() {
-        assert!(crate::tools::sch_analysis::tools()
-            .iter()
-            .all(|tool| tool.name != "plan_schematic_cleanup"));
+        assert!(
+            crate::tools::sch_analysis::tools::<crate::tools::Standalone>()
+                .iter()
+                .all(|tool| tool.name != "plan_schematic_cleanup")
+        );
         assert_readability_route("plan_schematic_cleanup").await;
     }
 
@@ -201,9 +205,11 @@ mod tests {
 
     #[tokio::test]
     async fn block_placement_belongs_only_to_readability() {
-        assert!(crate::tools::sch_analysis::tools()
-            .iter()
-            .all(|tool| tool.name != "preview_block_placement"));
+        assert!(
+            crate::tools::sch_analysis::tools::<crate::tools::Standalone>()
+                .iter()
+                .all(|tool| tool.name != "preview_block_placement")
+        );
         assert_readability_route("preview_block_placement").await;
     }
 
@@ -229,9 +235,11 @@ mod tests {
 
     #[tokio::test]
     async fn field_placement_belongs_to_readability() {
-        assert!(crate::tools::sch_components::tools()
-            .iter()
-            .all(|tool| tool.name != "autoplace_schematic_fields"));
+        assert!(
+            crate::tools::sch_components::tools::<crate::tools::Standalone>()
+                .iter()
+                .all(|tool| tool.name != "autoplace_schematic_fields")
+        );
         assert_readability_route("autoplace_schematic_fields").await;
     }
 }
