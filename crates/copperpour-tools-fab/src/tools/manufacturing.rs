@@ -1791,7 +1791,7 @@ mod order_link_tests {
     }
 
     fn ctx() -> ToolContext {
-        ToolContext::new(
+        ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into()),
                 ..Default::default()
@@ -1896,7 +1896,8 @@ mod order_link_tests {
         (base, count, last)
     }
 
-    const ORDER_BOARD: &str = include_str!("../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb");
+    const ORDER_BOARD: &str =
+        include_str!("../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb");
 
     fn prepared_package() -> PackageBuild {
         PackageBuild {
@@ -2246,7 +2247,7 @@ mod order_link_tests {
             _staging: None,
         };
 
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: fake_cli.to_string_lossy().into_owned(),
                 ..Default::default()
@@ -2338,8 +2339,7 @@ mod order_link_tests {
         })
         .await
         .unwrap();
-        #[cfg(feature = "issue-reporting")]
-        let reporter = super::package_export_option_tests::isolated_reporter(&handler, dir.path());
+        let reporter = crate::test_support::RecordingCaptureSink::install(&handler);
         let order = || {
             super::package_export_option_tests::call_served(
                 &handler,
@@ -2357,7 +2357,6 @@ mod order_link_tests {
         assert!(result.is_error, "{failure}");
         assert_eq!(failure["message"], failure["reason"], "{failure}");
         assert_eq!(failure["error"]["reason"], failure["reason"], "{failure}");
-        #[cfg(feature = "issue-reporting")]
         super::package_export_option_tests::assert_reported(
             &reporter,
             "generate_jlcpcb_order_link",
@@ -2503,9 +2502,8 @@ mod order_link_tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
-    /// A repeated upload failure joins its report although the transport or
-    /// EasyEDA text differs; a different failure keeps its own report.
-    #[cfg(feature = "issue-reporting")]
+    /// A repeated upload failure has the same capture key although the transport or
+    /// EasyEDA text differs; a different failure gets a distinct key.
     #[tokio::test]
     async fn a_repeated_upload_failure_joins_its_report_whatever_its_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -2520,7 +2518,7 @@ mod order_link_tests {
         })
         .await
         .unwrap();
-        let reporter = super::package_export_option_tests::isolated_reporter(&handler, dir.path());
+        let reporter = crate::test_support::RecordingCaptureSink::install(&handler);
         let answer = |status: &str, length: usize, body: &str| {
             Some(format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
@@ -2562,24 +2560,27 @@ mod order_link_tests {
             ),
             (answer("200 OK", 1, "a"), answer("200 OK", 2, "{}"), "sent"),
         ];
-        for (first, second, outcome) in pairs {
+        for (index, (first, second, outcome)) in pairs.into_iter().enumerate() {
             let first = order(first).await;
             let second = order(second).await;
             assert_ne!(first["reason"], second["reason"]);
             for failure in [first, second] {
                 assert_eq!(failure["upload_outcome"], outcome, "{failure}");
             }
-            let reports = reporter.list_pending();
-            assert!(
-                reports.iter().all(|report| report.count == 2),
-                "{reports:#?}"
-            );
+            let reports = reporter.captured();
+            assert_eq!(reports.len(), (index + 1) * 2);
+            let pair = &reports[index * 2..];
+            assert_eq!(pair[0], pair[1], "{reports:#?}");
+            assert!(!reports[..index * 2].contains(&pair[0]), "{reports:#?}");
         }
         // A rejected request is neither the server failing nor a redirect.
-        order(answer("400 Bad Request", 1, "a")).await;
-        assert_eq!(reporter.list_pending().len(), 5);
-        order(answer("302 Found", 1, "a")).await;
-        assert_eq!(reporter.list_pending().len(), 6);
+        for status in ["400 Bad Request", "302 Found"] {
+            let before = reporter.captured();
+            order(answer(status, 1, "a")).await;
+            let reports = reporter.captured();
+            assert_eq!(reports.len(), before.len() + 1);
+            assert!(!before.contains(reports.last().unwrap()), "{reports:#?}");
+        }
     }
 
     #[tokio::test]
@@ -2737,7 +2738,7 @@ mod order_link_tests {
     #[ignore = "needs a board open in KiCad; see the comment"]
     async fn live_order_of_the_open_board() {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: var("KICAD_CLI"),
                 ipc_address: var("KICAD_API_SOCKET"),
@@ -2811,7 +2812,7 @@ mod package_export_option_tests {
 
     #[test]
     fn package_schema_exposes_applied_gerber_and_position_options() {
-        let package = tools()
+        let package = tools::<crate::tools::Standalone>()
             .into_iter()
             .find(|tool| tool.name == "export_manufacturing_package")
             .unwrap();
@@ -2837,7 +2838,7 @@ mod package_export_option_tests {
                     "output_dir": output,
                     "limit": limit
                 }),
-                &ToolContext::new(
+                &ToolContext::<crate::tools::Standalone>::new(
                     crate::tools::ServerConfig::default(),
                     std::sync::Arc::new(crate::router::ToolRouter::empty()),
                 ),
@@ -2852,50 +2853,19 @@ mod package_export_option_tests {
         assert!(!output.exists());
     }
 
-    /// Captures reports in `dir`, with automatic sending off.
-    #[cfg(feature = "issue-reporting")]
-    pub(super) fn isolated_reporter(
-        handler: &crate::mcp::handler::McpHandler,
-        dir: &std::path::Path,
-    ) -> std::sync::Arc<crate::issue_reporting::IssueReporter> {
-        use crate::issue_reporting::{IssueReporter, IssueReportingConfig};
-        let reporter = std::sync::Arc::new(IssueReporter::with_overrides(
-            IssueReportingConfig {
-                enabled: true,
-                capture: true,
-                automatic: false,
-            },
-            None,
-            Some(dir.join("pending-reports")),
-            None,
-            None,
-            "stdio".into(),
-            None,
-        ));
-        handler.set_issue_reporter(reporter.clone());
-        let config = reporter.effective_config();
-        assert!(config.enabled && config.capture && !config.automatic);
-        assert!(reporter.list_pending().is_empty());
-        reporter
-    }
-
-    /// The one report `failure` queued `count` times: this tool's, under
-    /// its error kind.
-    #[cfg(feature = "issue-reporting")]
     pub(super) fn assert_reported(
-        reporter: &crate::issue_reporting::IssueReporter,
+        reporter: &crate::test_support::RecordingCaptureSink,
         tool: &str,
         failure: &serde_json::Value,
-        count: u32,
+        count: usize,
     ) {
-        let reports = reporter.list_pending();
-        assert_eq!(reports.len(), 1, "{failure}");
-        assert_eq!(reports[0].count, count, "{failure}");
-        assert_eq!(reports[0].payload.tool.as_deref(), Some(tool));
-        assert_eq!(
-            reports[0].payload.error_kind.as_deref(),
-            failure["error"]["kind"].as_str(),
-            "{failure}"
+        let reports = reporter.captured();
+        assert_eq!(reports.len(), count, "{failure}");
+        assert_eq!(reports[0].tool, tool);
+        assert_eq!(reports[0].error_kind, failure["error"]["kind"], "{failure}");
+        assert!(
+            reports.iter().all(|report| report == &reports[0]),
+            "{reports:#?}"
         );
     }
 
@@ -2925,7 +2895,7 @@ mod package_export_option_tests {
         )
         .unwrap();
         let cli = crate::tools::cli::test_support::noop_cli(dir.path());
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: cli.display().to_string(),
                 kicad_binary: String::new(),
@@ -3011,7 +2981,9 @@ mod package_export_option_tests {
         let board = dir.path().join("order.kicad_pcb");
         std::fs::write(
             &board,
-            include_str!("../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb"),
+            include_str!(
+                "../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb"
+            ),
         )
         .unwrap();
         let output = dir.path().join("package");
@@ -3021,11 +2993,8 @@ mod package_export_option_tests {
             eager_toolsets: true,
             ..Default::default()
         };
-        let handler = crate::test_handler(config.clone())
-            .await
-            .unwrap();
-        #[cfg(feature = "issue-reporting")]
-        let reporter = isolated_reporter(&handler, dir.path());
+        let handler = crate::test_handler(config.clone()).await.unwrap();
+        let reporter = crate::test_support::RecordingCaptureSink::install(&handler);
 
         let result = call_served(&handler, "export_manufacturing_package", args.clone()).await;
         assert!(result.is_error);
@@ -3036,7 +3005,6 @@ mod package_export_option_tests {
             "{body}"
         );
         assert_eq!(body["message"], INCOMPLETE_PACKAGE, "{body}");
-        #[cfg(feature = "issue-reporting")]
         assert_reported(&reporter, "export_manufacturing_package", &body, 1);
         assert_eq!(body["complete"], false);
         let files = body["files"].as_array().unwrap();
@@ -3062,7 +3030,7 @@ mod package_export_option_tests {
 
         // The verdict still comes first (#69); a served notice can re-sort
         // the keys, so read the handler's own text.
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             config,
             std::sync::Arc::new(crate::router::ToolRouter::empty()),
         );
@@ -3086,10 +3054,12 @@ mod package_export_option_tests {
         let board = dir.path().join("order.kicad_pcb");
         std::fs::write(
             &board,
-            include_str!("../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb"),
+            include_str!(
+                "../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb"
+            ),
         )
         .unwrap();
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: board_files_cli(dir.path(), true).display().to_string(),
                 ..Default::default()
@@ -3244,8 +3214,7 @@ mod package_export_option_tests {
         })
         .await
         .unwrap();
-        #[cfg(feature = "issue-reporting")]
-        let reporter = isolated_reporter(&handler, dir.path());
+        let reporter = crate::test_support::RecordingCaptureSink::install(&handler);
 
         let result = call_served(
             &handler,
@@ -3272,8 +3241,7 @@ mod package_export_option_tests {
                 .contains("JLCPCB CPL coordinates must use millimetres"),
             "{body}"
         );
-        #[cfg(feature = "issue-reporting")]
-        assert!(reporter.list_pending().is_empty(), "{body}");
+        assert!(reporter.captured().is_empty(), "{body}");
     }
 
     #[tokio::test]
@@ -3284,7 +3252,7 @@ mod package_export_option_tests {
         let output = dir.path().join("package");
         let policy = dir.path().join("policy.json");
         std::fs::write(&policy, "{}").unwrap();
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: String::new(),
                 kicad_binary: String::new(),
@@ -3460,7 +3428,7 @@ mod net_track_count_tests {
     // ─── End to end through the tool ─────────────────────────────────────────
 
     fn test_ctx() -> ToolContext {
-        ToolContext::new(
+        ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: String::new(),
                 kicad_binary: String::new(),
@@ -3538,7 +3506,7 @@ mod readiness_evidence_tests {
 
     /// No kicad-cli, so DRC cannot run — the point of these tests.
     fn ctx_without_kicad_cli() -> ToolContext {
-        ToolContext::new(
+        ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: String::new(),
                 kicad_binary: String::new(),
@@ -3618,7 +3586,9 @@ mod readiness_evidence_tests {
         let project_path = board.with_extension("kicad_pro");
         std::fs::write(
             &board,
-            include_str!("../../../copperpour-core/tests/fixtures/netclass_diff_pair_kicad10.kicad_pcb"),
+            include_str!(
+                "../../../copperpour-core/tests/fixtures/netclass_diff_pair_kicad10.kicad_pcb"
+            ),
         )
         .unwrap();
         /// The `project_settings` source and the minimum track width issues.
@@ -3709,7 +3679,9 @@ mod readiness_evidence_tests {
         let project_path = board.with_extension("kicad_pro");
         std::fs::write(
             &board,
-            include_str!("../../../copperpour-core/tests/fixtures/netclass_diff_pair_kicad10.kicad_pcb"),
+            include_str!(
+                "../../../copperpour-core/tests/fixtures/netclass_diff_pair_kicad10.kicad_pcb"
+            ),
         )
         .unwrap();
         let check = |fab_house: &'static str| {
@@ -3833,7 +3805,9 @@ mod bounded_issue_tests {
             let board = dir.path().join("board.kicad_pcb");
             std::fs::write(
                 &board,
-                include_str!("../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb"),
+                include_str!(
+                    "../../../copperpour-core/tests/fixtures/specctra_two_resistors.kicad_pcb"
+                ),
             )
             .unwrap();
             let row = |n: usize| json!({"severity": "error", "type": "clearance", "description": format!("clearance {n}"), "items": []});
@@ -3962,8 +3936,7 @@ mod bounded_issue_tests {
     #[tokio::test]
     async fn an_output_over_the_board_a_directory_or_a_file_is_refused_first() {
         let served = Served::new().await;
-        #[cfg(feature = "issue-reporting")]
-        let (_store, reporter, _) = crate::test_support::isolated_issue_reporter(&served.handler);
+        let reporter = crate::test_support::RecordingCaptureSink::install(&served.handler);
         let inputs =
             ["kicad_pro", "kicad_dru", "kicad_sch"].map(|ext| served.board.with_extension(ext));
         for input in &inputs {
@@ -3995,8 +3968,7 @@ mod bounded_issue_tests {
         for input in &inputs {
             assert_eq!(std::fs::read(input).unwrap(), b"source sentinel");
         }
-        #[cfg(feature = "issue-reporting")]
-        assert!(reporter.list_pending().is_empty());
+        assert!(reporter.captured().is_empty());
     }
 
     #[tokio::test]
@@ -4016,7 +3988,7 @@ mod bounded_issue_tests {
         // The handler refuses a malformed limit without the schema too.
         let direct = handle_validate_for_manufacturing(
             &json!({ "board": served.board, "limit": 1.5 }),
-            &ToolContext::new(
+            &ToolContext::<crate::tools::Standalone>::new(
                 crate::tools::ServerConfig::default(),
                 std::sync::Arc::new(crate::router::ToolRouter::empty()),
             ),
@@ -4062,8 +4034,7 @@ mod bounded_issue_tests {
     #[tokio::test]
     async fn an_output_that_cannot_be_inspected_remains_reportable() {
         let served = Served::new().await;
-        #[cfg(feature = "issue-reporting")]
-        let (_store, reporter, _) = crate::test_support::isolated_issue_reporter(&served.handler);
+        let reporter = crate::test_support::RecordingCaptureSink::install(&served.handler);
         // A link to itself cannot be resolved.
         let parent = served.dir.path().join("loop");
         std::os::unix::fs::symlink(&parent, &parent).unwrap();
@@ -4079,8 +4050,7 @@ mod bounded_issue_tests {
             "{reason}"
         );
         assert!(reason.contains(&error.to_string()), "{reason}");
-        #[cfg(feature = "issue-reporting")]
-        assert_eq!(reporter.list_pending().len(), 1);
+        assert_eq!(reporter.captured().len(), 1);
     }
 }
 
@@ -4099,8 +4069,9 @@ mod copper_layer_count_tests {
     use super::*;
     use serde_json::json;
 
-    const SIX_LAYER: &str =
-        include_str!("../../../copperpour-core/tests/fixtures/six_layer_power_planes_kicad10.kicad_pcb");
+    const SIX_LAYER: &str = include_str!(
+        "../../../copperpour-core/tests/fixtures/six_layer_power_planes_kicad10.kicad_pcb"
+    );
 
     /// Two copper layers, both `signal` — the control the old scan got right.
     const TWO_LAYER: &str = "(kicad_pcb\n\
@@ -4111,7 +4082,7 @@ mod copper_layer_count_tests {
         )\n";
 
     fn ctx() -> ToolContext {
-        ToolContext::new(
+        ToolContext::<crate::tools::Standalone>::new(
             crate::tools::ServerConfig {
                 kicad_cli: String::new(),
                 kicad_binary: String::new(),
@@ -4446,7 +4417,7 @@ mod estimate_cost_catalog_tests {
             "fab_house": fab_house,
             "quantity": 5
         });
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             config(db_path),
             std::sync::Arc::new(crate::router::ToolRouter::empty()),
         );
@@ -4675,7 +4646,7 @@ mod estimate_cost_catalog_tests {
             "board": write_board(dir.path()).to_str().unwrap(),
             "quantity": u64::MAX
         });
-        let ctx = ToolContext::new(
+        let ctx = ToolContext::<crate::tools::Standalone>::new(
             config(&seed_catalog(dir.path())),
             std::sync::Arc::new(crate::router::ToolRouter::empty()),
         );
@@ -4728,7 +4699,8 @@ mod board_outline_size_tests {
 
     /// A hand-written board with each item on one line, a 50 mm x 40 mm
     /// rectangle of four `gr_line`s: the case the text scan already got right.
-    const SINGLE_LINE: &str = include_str!("../../../copperpour-core/tests/fixtures/test.kicad_pcb");
+    const SINGLE_LINE: &str =
+        include_str!("../../../copperpour-core/tests/fixtures/test.kicad_pcb");
 
     /// pcbnew 9's own save, the board the IPC tests drive.
     const RECT_KICAD_9: &str =
