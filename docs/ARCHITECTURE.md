@@ -186,7 +186,7 @@ Board writes use three distinct patterns:
 1. Live IPC handlers call `KiCadIpcClient::ensure_board_is_active` in
    `copperpour-ipc/src/client/documents.rs` before changing the editor document.
 2. Hybrid handlers use `attempt_ipc_write` in
-   `copperpour-core/src/tools/pcb_board/write_gate.rs`. File fallback is
+   `copperpour-tools-pcb/src/tools/pcb_board/write_gate.rs`. File fallback is
    allowed only when the
    transport is unreachable or the requested board is positively absent from a
    complete, trustworthy set of open PCB document identities. Ambiguous document
