@@ -4,7 +4,6 @@ use super::footprint_ops::invalid_library_argument;
 use super::search_and_info::top_level_symbol_names;
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
-use crate::tools::footprint_metadata::quote_string;
 use crate::tools::symbol_fields::{quoted_as_stored, same_symbol};
 use crate::tools::{get_path, require_str, ToolContext};
 use copperpour_schematic_editor::types::fmt_f64;
@@ -13,7 +12,7 @@ use copperpour_sexp::geometry::round6;
 pub use copperpour_sexp::geometry::SCHEMATIC_PIN_GRID_MM as SYMBOL_GRID;
 #[cfg(test)]
 use copperpour_sexp::parser::{parse_sexp, SexpNode};
-use copperpour_sexp::writer::{find_direct_child_blocks, write_atomic_if_unchanged};
+use copperpour_sexp::writer::{find_direct_child_blocks, quote_string, write_atomic_if_unchanged};
 use serde_json::json;
 
 // ─── Symbol library tools ─────────────────────────────────────────────────────

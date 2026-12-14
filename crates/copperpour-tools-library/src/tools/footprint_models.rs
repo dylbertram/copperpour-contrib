@@ -5,7 +5,7 @@ use crate::tools::{ToolContext, ToolDef};
 use copperpour_schematic_editor::types::fmt_f64;
 use copperpour_sexp::writer::{
     apply_edits, find_balanced_block, find_block_with_leading_whitespace, find_direct_child_blocks,
-    write_atomic_if_unchanged, SexpEdit,
+    quote_string, write_atomic_if_unchanged, SexpEdit,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -558,23 +558,6 @@ fn indent_before(source: &str, offset: usize) -> Option<String> {
         .chars()
         .all(|character| matches!(character, ' ' | '\t'))
         .then(|| indent.to_string())
-}
-
-fn quote_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for character in value.chars() {
-        match character {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            other => escaped.push(other),
-        }
-    }
-    escaped.push('"');
-    escaped
 }
 
 fn invalid(field: &str, reason: impl Into<String>) -> ModelError {

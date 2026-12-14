@@ -462,7 +462,7 @@ impl SchematicCommand {
             if node.find("lib_id").is_none() {
                 continue;
             }
-            let reference = symbol_property(&node, "Reference").unwrap_or_default();
+            let reference = node.property_value("Reference").unwrap_or_default();
             let unit = node
                 .find("unit")
                 .and_then(|unit| unit.get(1))
@@ -1277,14 +1277,6 @@ fn remove_instance_projects(symbol: &str, dropped: &[String]) -> Result<String, 
         }
     }
     Ok(apply_edits(symbol.to_owned(), edits))
-}
-
-fn symbol_property<'a>(node: &'a SexpNode, name: &str) -> Option<&'a str> {
-    node.find_all("property")
-        .into_iter()
-        .find(|property| property.get(1).and_then(SexpNode::as_str) == Some(name))
-        .and_then(|property| property.get(2))
-        .and_then(SexpNode::as_str)
 }
 
 fn insert_symbol_instance_path(
