@@ -833,7 +833,7 @@ async fn run_check(
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                return Ok(Err(invalid_arg("board", &error.to_string())));
+                return Ok(Err(invalid_arg("board", error.to_string())));
             }
             Err(error) => {
                 return Err(error)
