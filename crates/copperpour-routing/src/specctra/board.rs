@@ -595,6 +595,7 @@ pub(super) fn footprints(
                 Some("rect") => PadShape::Rect,
                 Some("roundrect") => PadShape::RoundRect,
                 Some("oval") => PadShape::Oval,
+                Some("custom") => PadShape::Custom,
                 Some(other) => bail!(
                     "unsupported first routing profile: pad {reference}-{number} has shape '{other}'"
                 ),
@@ -724,6 +725,8 @@ pub(super) fn footprints(
                     size_y_um,
                     corner_radius_um,
                     drill_um,
+                    custom_copper: (shape == PadShape::Custom)
+                        .then(|| format!("{:?}{:?}", pad.find("options"), pad.find("primitives"))),
                 },
             });
         }

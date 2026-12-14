@@ -349,6 +349,7 @@ fn padstack(name: &str, key: &PadstackKey) -> dsn::Padstack {
                 .map(|(x, y)| dsn::Point { x, y })
                 .collect(),
             }),
+            PadShape::Custom => unreachable!("export_rust refuses a custom pad before writing"),
         })
         .collect();
     dsn::Padstack {
