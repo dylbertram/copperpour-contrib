@@ -9,7 +9,8 @@
 //! default, returns that normalized plan and a `plan_revision` bound to it, to
 //! the document KiCad named for the board, and to the board's net table and
 //! enabled layers, so a renamed net makes the revision stale. An apply needs
-//! the revision.
+//! the revision, and may name the plan by it alone: the server keeps its last
+//! few dry runs' plans (#1018).
 //!
 //! An apply is one commit plus a read-back, not an atomic transaction. KiCad
 //! answers `CreateItems` per item, and its answer echoes the request: it names
@@ -30,7 +31,7 @@ use crate::tools::footprint_graphics::point_schema;
 use crate::tools::pcb_board_outline::{beyond_board_limit, board_coordinate_nm, mm_text};
 use crate::tools::{
     get_path, invalid_arg, ipc_failure_result, with_bound_board_ipc_classified, BoardAccess,
-    BoardBinding, ToolContext, ToolDef,
+    BoardBinding, ContextInternals, ToolContext, ToolDef,
 };
 use copperpour_ipc::builders::{self, any_is, nm_to_mm, pack_any};
 use copperpour_ipc::client::{IpcItemCreation, IpcOutcomeUnknown, KiCadIpcClient};
@@ -41,8 +42,9 @@ use kiapi::common::types::{DocumentSpecifier, Vector2};
 use prost::Message;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 const TRACK: &str = "kiapi.board.types.Track";
 const VIA: &str = "kiapi.board.types.Via";
@@ -111,12 +113,15 @@ pub(crate) fn tool<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
          one KiCad commit (one undo step), without saving. A dry run, the default, checks every \
          item and returns the normalized plan (millimetres rounded to the nanometre, layers and \
          nets resolved) and a plan_revision; apply with dry_run=false and that plan_revision as \
-         expected_plan_revision. Refused before anything is written: a net the board does not \
-         have (an empty net is refused, never bound to no net), a layer that is not a copper \
-         layer of the board, a width, drill or size of zero or less, a drill not smaller than \
-         its via, a via span that is not its via_type's, a zero-length track, an empty plan, \
-         a missing or stale revision. KiCad \
-         answers per item and can store an item on the net of the copper it touches, so this \
+         expected_plan_revision. The apply may omit tracks and vias: it then takes the plan from \
+         that dry run, which this server process keeps for its last 8 dry runs, and is refused \
+         as invalid_argument before anything is sent to KiCad when it does not hold it; the \
+         plan is checked against the board again either way. Refused before anything is \
+         written: a net the board does not have (an empty net is refused, never bound to no \
+         net), a layer that is not a copper layer of the board, a width, drill or size of zero \
+         or less, a drill not smaller than its via, a via span that is not its via_type's, a \
+         zero-length track, an empty plan, a missing or stale revision. KiCad answers per item \
+         and can store an item on the net of the copper it touches, so this \
          is one commit plus a read-back, not an atomic transaction: every created item is read \
          back by UUID after the commit and the response comes from that read-back. If KiCad \
          stored any item on another net, the whole batch is removed again in a second commit \
@@ -153,7 +158,7 @@ pub(crate) fn tool<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
                 },
                 "expected_plan_revision": {
                     "type": "string",
-                    "description": "Required when dry_run is false: the plan_revision of a current dry run"
+                    "description": "Required when dry_run is false: the plan_revision of a current dry run. With tracks and vias omitted, the apply takes that dry run's plan from this server process"
                 }
             },
             "required": ["board"],
@@ -761,6 +766,33 @@ fn plan_json(plan: &Plan, revision: &str) -> Value {
     })
 }
 
+/// How many dry-run plans this server process keeps.
+const KEPT_PLANS: usize = 8;
+
+/// The latest dry runs' requests by `plan_revision`, oldest first, so an apply
+/// can name its plan by revision alone instead of sending it again. An apply
+/// still resolves the request against the board and recomputes the revision.
+#[derive(Default)]
+struct KeptPlans(Mutex<VecDeque<(String, Request)>>);
+
+impl KeptPlans {
+    fn keep(&self, revision: String, request: Request) {
+        let mut plans = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        plans.push_back((revision, request));
+        if plans.len() > KEPT_PLANS {
+            plans.pop_front();
+        }
+    }
+
+    fn get(&self, revision: &str) -> Option<Request> {
+        let plans = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        plans
+            .iter()
+            .find(|(kept, _)| kept == revision)
+            .map(|(_, request)| request.clone())
+    }
+}
+
 /// One item of the batch as the responses name it.
 struct Requested {
     label: String,
@@ -1065,6 +1097,22 @@ const STALE_PLAN: &str =
      holds changed since the dry run. Nothing was written; run the dry run again and apply \
      its plan_revision.";
 
+fn no_kept_plan() -> CallToolResult {
+    CallToolResult::error_kind(
+        ToolErrorKind::InvalidArgument {
+            field: "expected_plan_revision".to_string(),
+            reason: format!(
+                "names no plan this server keeps: tracks and vias were omitted, and only the \
+                 last {KEPT_PLANS} dry runs of this server process are kept"
+            ),
+        },
+        "apply_copper has no dry-run plan with that revision: the server may have restarted, \
+         the plan may have given way to newer dry runs, or the dry run went to another server \
+         process. Nothing was sent to KiCad; send tracks and vias with the revision, or dry-run \
+         again.",
+    )
+}
+
 /// Nothing from this call remains on the board, and here is why.
 fn blocked(summary: &str, reasons: Vec<String>, restored: &str) -> CallToolResult {
     CallToolResult::error_kind(
@@ -1124,9 +1172,20 @@ async fn handle_apply_copper(
              to KiCad.",
         ));
     }
-    let request = match parse_request(args) {
-        Ok(request) => request,
-        Err(faults) => return Ok(refusal(&faults)),
+    let kept = ctx.get_or_init_extension::<KeptPlans>();
+    let request = match expected.as_deref() {
+        Some(revision)
+            if !dry_run && args.get("tracks").is_none() && args.get("vias").is_none() =>
+        {
+            match kept.get(revision) {
+                Some(request) => request,
+                None => return Ok(no_kept_plan()),
+            }
+        }
+        _ => match parse_request(args) {
+            Ok(request) => request,
+            Err(faults) => return Ok(refusal(&faults)),
+        },
     };
 
     let live_path = board_path.clone();
@@ -1137,7 +1196,7 @@ async fn handle_apply_copper(
             &live_path,
             &request,
             expected.as_deref().filter(|_| !dry_run),
-            dry_run,
+            dry_run.then_some(&*kept),
         )
     })
     .await?;
@@ -1150,15 +1209,16 @@ async fn handle_apply_copper(
     })
 }
 
-/// The plan on the board KiCad holds, or, given the revision a dry run
-/// returned, the batch in one commit, read back and guarded.
+/// The plan on the board KiCad holds, for a dry run, which keeps it in
+/// `keep_in`; or, given the revision a dry run returned, the batch in one
+/// commit, read back and guarded.
 fn apply_live(
     client: &KiCadIpcClient,
     document: DocumentSpecifier,
     board_path: &Path,
     request: &Request,
     expected: Option<&str>,
-    dry_run: bool,
+    keep_in: Option<&KeptPlans>,
 ) -> anyhow::Result<CallToolResult> {
     let nets = client.get_nets_in(document.clone())?;
     let enabled = client.get_enabled_layers_in(document.clone())?;
@@ -1167,7 +1227,8 @@ fn apply_live(
         Err(faults) => return Ok(refusal(&faults)),
     };
     let revision = plan_revision(&document, &nets, &enabled, &plan);
-    if dry_run {
+    if let Some(kept) = keep_in {
+        kept.keep(revision.clone(), request.clone());
         return Ok(CallToolResult::json(&plan_json(&plan, &revision)));
     }
     if expected != Some(revision.as_str()) {
@@ -1585,6 +1646,17 @@ mod plan_tests {
             "{}",
             reason("F.SilkS")
         );
+    }
+
+    #[test]
+    fn only_the_last_eight_dry_runs_are_kept() {
+        let kept = KeptPlans::default();
+        for index in 0..9 {
+            kept.keep(format!("r{index}"), Request::default());
+        }
+        assert!(kept.get("r0").is_none());
+        assert!(kept.get("r1").is_some());
+        assert!(kept.get("r8").is_some());
     }
 
     #[test]
@@ -2470,6 +2542,7 @@ mod served_tests {
         board_path: std::path::PathBuf,
         board: Arc<Mutex<Board>>,
         handler: McpHandler,
+        reports: Arc<crate::test_support::RecordingCaptureSink>,
         _server: MockIpcServer,
     }
 
@@ -2490,11 +2563,13 @@ mod served_tests {
         })
         .await
         .unwrap();
+        let reports = crate::test_support::RecordingCaptureSink::install(&handler);
         Kicad {
             _dir: dir,
             board_path,
             board,
             handler,
+            reports,
             _server: server,
         }
     }
@@ -2702,6 +2777,86 @@ mod served_tests {
         kicad.assert_untouched();
     }
 
+    /// An apply that omits tracks and vias, by the revision alone.
+    fn by_revision(revision: &str) -> Value {
+        json!({ "dry_run": false, "expected_plan_revision": revision })
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_plan_is_applied_by_its_revision_alone() {
+        let kicad = kicad().await;
+        let revision = kicad.plan(&clear_batch()).await;
+        kicad.board.lock().unwrap().sent.clear();
+
+        // A dry run, or an apply that sends an array, never takes the kept plan.
+        let (is_error, answer) = kicad
+            .call(json!({ "expected_plan_revision": revision }))
+            .await;
+        assert!(is_error, "{answer}");
+        assert_eq!(answer["error"]["field"], "tracks", "{answer}");
+        for (key, item) in [("tracks", t1()), ("vias", v1())] {
+            let mut one_array = by_revision(&revision);
+            one_array[key] = json!([item]);
+            let (is_error, answer) = kicad.call(one_array).await;
+            assert!(is_error, "{key}: {answer}");
+            assert_eq!(kind(&answer), "stale_target", "{key}: {answer}");
+        }
+        kicad.assert_untouched();
+
+        let (is_error, answer) = kicad.call(by_revision(&revision)).await;
+        assert!(!is_error, "{answer}");
+        assert_eq!(answer["plan_revision"], json!(revision));
+        assert_eq!(answer["source"], "ipc_readback");
+        assert_eq!(answer["tracks"][0]["uuid"], T1);
+        assert_eq!(answer["tracks"][0]["end"], json!({ "x": 135.0, "y": 90.0 }));
+        assert_eq!(answer["vias"][0]["uuid"], V1);
+        assert_eq!(
+            answer["vias"][0]["position"],
+            json!({ "x": 135.0, "y": 90.0 })
+        );
+        assert_eq!(
+            kicad.on_board(),
+            BTreeSet::from([T1.to_string(), V1.to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_alone_that_names_no_kept_plan_sends_nothing() {
+        let kicad = kicad().await;
+        let (is_error, answer) = kicad.call(by_revision("sha256:unknown")).await;
+        assert!(is_error, "{answer}");
+        assert_eq!(kind(&answer), "invalid_argument");
+        assert_eq!(answer["error"]["field"], "expected_plan_revision");
+        let message = answer["message"].as_str().unwrap();
+        assert!(
+            message.contains("no dry-run plan with that revision")
+                && message.contains("send tracks and vias with the revision, or dry-run again"),
+            "{message}"
+        );
+        assert!(kicad.sent().is_empty(), "{:?}", kicad.sent());
+        assert!(kicad.reports.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_kept_plan_is_checked_against_the_board_again() {
+        let kicad = kicad().await;
+        let revision = kicad.plan(&clear_batch()).await;
+        kicad.board.lock().unwrap().net_b_renamed = true;
+        kicad.board.lock().unwrap().sent.clear();
+        let (is_error, answer) = kicad.call(by_revision(&revision)).await;
+        assert!(is_error, "{answer}");
+        assert_eq!(kind(&answer), "stale_target");
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("The plan revision is stale"),
+            "{answer}"
+        );
+        kicad.assert_untouched();
+        assert!(kicad.reports.captured().is_empty());
+    }
+
     #[tokio::test]
     async fn a_clear_batch_is_one_commit_reported_from_the_read_back() {
         let kicad = kicad().await;
@@ -2811,6 +2966,11 @@ mod served_tests {
             assert!(reason.contains(kiid), "{kiid} missing from {reason}");
         }
         assert!(reason.contains("still finds 4 of its 4 items"), "{reason}");
+        assert_eq!(
+            kicad.reports.captured().len(),
+            1,
+            "an uncertain outcome is reported"
+        );
     }
 
     #[tokio::test]
