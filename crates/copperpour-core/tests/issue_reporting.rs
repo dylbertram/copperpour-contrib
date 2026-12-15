@@ -2499,3 +2499,100 @@ async fn set_footprint_rule_areas_refusals_add_no_report() {
     assert_eq!(std::fs::read_to_string(&footprint).unwrap(), before);
     assert!(events.lock().unwrap().is_empty());
 }
+
+/// Both power placers refuse a `lib_id` that is not a power symbol, and an
+/// empty `power_net`, before writing (#854).
+#[tokio::test]
+async fn power_symbol_lib_id_refusals_add_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    // Apart from the nested project, which would otherwise claim it.
+    let ecc83_dir = tempfile::tempdir().unwrap();
+    let ecc83 = ecc83_dir.path().join("ecc83-pp.kicad_sch");
+    std::fs::write(&ecc83, include_str!("fixtures/ecc83_multiunit.kicad_sch")).unwrap();
+    for (name, content) in [
+        (
+            "nested_pages.kicad_pro",
+            include_str!("fixtures/annotate_nested_hierarchy/nested_pages.kicad_pro"),
+        ),
+        (
+            "nested_pages.kicad_sch",
+            include_str!("fixtures/annotate_nested_hierarchy/nested_pages.kicad_sch"),
+        ),
+        (
+            "bank.kicad_sch",
+            include_str!("fixtures/annotate_nested_hierarchy/bank.kicad_sch"),
+        ),
+        (
+            "cell.kicad_sch",
+            include_str!("fixtures/annotate_nested_hierarchy/cell.kicad_sch"),
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let cell = dir.path().join("cell.kicad_sch");
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+    for toolset in ["sch_wiring", "sch_batch"] {
+        let (is_error, body) = call_tool(&handler, "load_toolset", json!({"name": toolset})).await;
+        assert!(!is_error, "{body}");
+    }
+
+    let not_power = |lib_id: &str| {
+        format!(
+            "Argument 'lib_id' is invalid: '{lib_id}' is not a power symbol: \
+             its definition has no (power) flag"
+        )
+    };
+    const EMPTY_POWER_NET: &str =
+        "Argument 'power_net' is invalid: \"\" is shorter than 1 character";
+    let pins = json!([{"reference": "R6", "pin_number": "1"}]);
+    for (tool, sheet, arguments, field, message) in [
+        (
+            "add_power_symbol",
+            &ecc83,
+            json!({"power_net": "GND", "lib_id": "ecc83-pp:R", "x": 25.4, "y": 25.4}),
+            "lib_id",
+            not_power("ecc83-pp:R"),
+        ),
+        (
+            "batch_add_power_symbol",
+            &cell,
+            json!({"power_net": "+3V3", "lib_id": "Device:R", "pins": pins.clone()}),
+            "lib_id",
+            not_power("Device:R"),
+        ),
+        (
+            "add_power_symbol",
+            &ecc83,
+            json!({"power_net": "", "lib_id": "ecc83-pp:GND", "x": 25.4, "y": 25.4}),
+            "power_net",
+            EMPTY_POWER_NET.to_string(),
+        ),
+        (
+            "batch_add_power_symbol",
+            &cell,
+            json!({"power_net": "", "lib_id": "power:+3V3", "pins": pins.clone()}),
+            "power_net",
+            EMPTY_POWER_NET.to_string(),
+        ),
+    ] {
+        let before = std::fs::read_to_string(sheet).unwrap();
+        let mut arguments = arguments;
+        arguments["schematic"] = json!(sheet);
+        let (is_error, body) = call_tool(&handler, tool, arguments).await;
+        assert!(is_error, "{tool}: {body}");
+        assert_eq!(body["error"]["kind"], "invalid_argument", "{tool}: {body}");
+        assert_eq!(body["error"]["field"], field, "{tool}: {body}");
+        assert_eq!(body["message"], message, "{tool}: {body}");
+        assert_eq!(std::fs::read_to_string(sheet).unwrap(), before, "{tool}");
+        assert!(handler.issue_reporter().list_pending().is_empty());
+    }
+    assert!(events.lock().unwrap().is_empty());
+}
