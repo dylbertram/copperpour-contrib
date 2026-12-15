@@ -158,6 +158,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "get_predefined_sizes",
     "get_solder_mask_settings",
     "list_custom_rules",
+    "list_drc_exclusions",
     // design_review
     "audit_connections",
     "audit_decoupling",
