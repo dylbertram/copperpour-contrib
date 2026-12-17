@@ -1580,6 +1580,44 @@ async fn field_placement_never_rewrites_a_value_that_looks_like_a_placement() {
     );
 }
 
+#[tokio::test]
+async fn field_placement_hides_an_inline_field_without_copying_its_line() {
+    let (_dir, path) = eeschema_fixture();
+    let sheet = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let at = "(at 154.94 127 90)";
+    let value = "\n\t\t(property \"Value\" \"1.5K\"";
+    let original = format!("{value}\n\t\t\t{at}");
+    let (before, after) = sheet.split_once(&original).unwrap();
+    let handler = served_edit_handler().await;
+    for (field, layout, indent) in [
+        ("Value", format!("{value} {at}"), "\t\t\t"),
+        ("Value", format!("{value}\n    {at}"), "    "),
+        // Share the previous property's closing line, too.
+        (
+            "Note",
+            format!(" (property private \"Note\" \"bench\" {at}){original}"),
+            "\t\t\t",
+        ),
+    ] {
+        let input = format!("{before}{layout}{after}");
+        std::fs::write(&path, &input).unwrap();
+        let (failed, result) = call_served_edit(
+            &handler,
+            json!({
+                "schematic": path, "reference": "R2", "field_placements": {field: {"hide": true}}
+            }),
+        )
+        .await;
+        assert!(!failed, "{result}");
+        assert_eq!(result["units"][0]["field_placements"][field]["hide"], true);
+        let written = std::fs::read_to_string(&path).unwrap();
+        let expected = input.replacen(at, &format!("{at}\n{indent}(hide yes)"), 1);
+        assert!(written == expected, "unexpected edit for {layout:?}");
+    }
+}
+
 /// Removing the hide token must not take whatever shares its line. Files
 /// are not all written one node per line — this fixture is deliberately
 /// not KiCad's own layout, because the hazard only exists in layouts KiCad
