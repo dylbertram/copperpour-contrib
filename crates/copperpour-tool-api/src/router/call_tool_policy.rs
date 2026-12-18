@@ -138,6 +138,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "check_board_page_fit",
     "check_3d_models",
     // library
+    "get_3d_model_info",
     "get_footprint_info",
     "get_symbol_info",
     "list_footprint_libraries",
