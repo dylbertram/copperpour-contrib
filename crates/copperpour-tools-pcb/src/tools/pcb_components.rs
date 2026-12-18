@@ -333,8 +333,12 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
              shapes rewritten as anonymous pads with empty layer sets. Resolves each affected \
              footprint from its library, restores its pads and drawing shapes while preserving \
              placement, identity and pad nets, and applies every requested repair in one KiCad \
-             undo commit. Defaults to a non-mutating dry run; apply requires the exact returned \
-             plan revision. Requires KiCAD running with the requested board open.",
+             undo commit. Back-side footprints are rebuilt on F.Cu and flipped with KiCad's \
+             native FlipItems inside the same commit (requiring KiCad 10.0.6 or newer; on apply, \
+             older KiCad rolls back and returns unsupported_capability, or ipc_outcome_unknown \
+             if rollback cannot be confirmed). Defaults to a non-mutating \
+             dry run; apply requires the exact returned plan revision. Requires KiCAD running \
+             with the requested board open.",
             json!({
                 "type": "object",
                 "properties": {

@@ -2644,3 +2644,282 @@ fn flip_component_refuses_pads_kicad_would_renet_copper_under() {
     assert_eq!(renetted.len(), 2, "{flipped}");
     assert_eq!(reported, renetted, "{flipped}");
 }
+
+/// Issue #1657: repairing a legacy-corrupted back-side footprint over live
+/// KiCad IPC rebuilds it on F.Cu, flips it via native `FlipItems` inside the
+/// same undo commit, and preserves back-side pad/graphic layers, orientation,
+/// live pad identity/net/lock, Reference/Value, BoardText, and 3D model.
+#[test]
+#[ignore = "requires a running KiCad GUI with a disposable live_ipc.kicad_pcb open"]
+fn repair_corrupted_back_side_footprint_preserves_back_layers_and_fields() {
+    use kiapi::board::types::{BoardGraphicShape, BoardLayer, BoardText, Footprint3DModel, Pad};
+    use kiapi::common::types::LockedState;
+
+    let board = std::path::PathBuf::from(
+        test_env("LIVE_KICAD_BOARD")
+            .expect("COPPERPOUR_LIVE_KICAD_BOARD must name the disposable open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let ipc = KiCadIpcClient::new(&socket);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let document = loop {
+        match ipc.find_open_board(&board) {
+            Ok(doc) => break doc,
+            Err(error)
+                if error.to_string().contains("AS_NOT_READY")
+                    && std::time::Instant::now() < deadline => {}
+            Err(error) => panic!("KiCad did not open the disposable board: {error:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+
+    let library_dir = board.parent().unwrap().join("repair-back-1657.pretty");
+    std::fs::create_dir_all(&library_dir).unwrap();
+    std::fs::write(
+        library_dir.join("C_0603_1608Metric.kicad_mod"),
+        include_str!("../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"),
+    )
+    .unwrap();
+
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool(
+        "load_toolset",
+        json!({ "name": ["library", "pcb_components"] }),
+    );
+    mcp.tool(
+        "register_footprint_library",
+        json!({
+            "library_path": library_dir,
+            "nickname": "RepairBack1657",
+            "scope": "project",
+            "project": board.with_extension("kicad_pro")
+        }),
+    );
+    let placed = tool_body(&mcp.tool(
+        "place_component",
+        json!({
+            "board": board,
+            "footprint": "RepairBack1657:C_0603_1608Metric",
+            "reference": "C900",
+            "x": 50.0,
+            "y": 60.0,
+            "rotation": 90.0,
+            "layer": "B.Cu"
+        }),
+    ));
+    assert_eq!(placed["layer"], "B.Cu", "{placed}");
+
+    // Give live pad "1" a real board net and lock live pad "2" before capturing
+    // the clean baseline, so the test verifies those live states survive repair.
+    let net_sig = ipc
+        .get_nets_in(document.clone())
+        .unwrap()
+        .into_iter()
+        .find(|net| net.name == "SIG1")
+        .expect("live_ipc.kicad_pcb defines SIG1");
+    let mut baseline = live_footprint(&ipc, &board, "C900");
+    baseline.locked = LockedState::LsLocked as i32;
+    let baseline_def = baseline.definition.as_mut().unwrap();
+    for item in &mut baseline_def.items {
+        if !copperpour_ipc::builders::any_is(item, "kiapi.board.types.Pad") {
+            continue;
+        }
+        let mut pad = Pad::decode(item.value.as_slice()).unwrap();
+        if pad.number == "1" {
+            pad.net = Some(copperpour_ipc::builders::net(
+                &net_sig.name,
+                net_sig.netcode,
+            ));
+        } else if pad.number == "2" {
+            pad.locked = LockedState::LsLocked as i32;
+        }
+        *item = copperpour_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+    }
+    ipc.run_commit("Seed C900 net and pad lock", |client| {
+        client.update_items_in(
+            document.clone(),
+            vec![copperpour_ipc::builders::pack_any(
+                &baseline,
+                "kiapi.board.types.FootprintInstance",
+            )],
+        )
+    })
+    .unwrap();
+    let clean = live_footprint(&ipc, &board, "C900");
+    assert_eq!(clean.layer, BoardLayer::BlBCu as i32);
+    assert_eq!(clean.locked, LockedState::LsLocked as i32);
+
+    // Corrupt C900 with the issue #244 signature: remove one BoardGraphicShape
+    // and append an anonymous layerless Pad.
+    let mut corrupted = clean.clone();
+    let def = corrupted.definition.as_mut().unwrap();
+    let shape_idx = def
+        .items
+        .iter()
+        .position(|item| {
+            copperpour_ipc::builders::any_is(item, "kiapi.board.types.BoardGraphicShape")
+        })
+        .expect("C_0603 has drawing shapes");
+    def.items.remove(shape_idx);
+    def.items.push(copperpour_ipc::builders::pack_any(
+        &Pad {
+            number: String::new(),
+            pad_stack: Some(kiapi::board::types::PadStack {
+                copper_layers: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        "kiapi.board.types.Pad",
+    ));
+    ipc.run_commit("Inject #244 corruption into C900", |client| {
+        client.update_items_in(
+            document.clone(),
+            vec![copperpour_ipc::builders::pack_any(
+                &corrupted,
+                "kiapi.board.types.FootprintInstance",
+            )],
+        )
+    })
+    .unwrap();
+
+    let dry_run = tool_body(&mcp.tool(
+        "repair_corrupted_footprints",
+        json!({ "board": board, "references": ["C900"], "dry_run": true }),
+    ));
+    assert_eq!(dry_run["status"], "ready", "{dry_run}");
+    let rev = dry_run["plan_revision"].as_str().unwrap();
+    let applied = tool_body(&mcp.tool(
+        "repair_corrupted_footprints",
+        json!({
+            "board": board,
+            "references": ["C900"],
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    ));
+    assert_eq!(applied["status"], "applied", "{applied}");
+
+    let c900_count = ipc
+        .list_footprints_in(document.clone())
+        .unwrap()
+        .iter()
+        .filter(|fp| fp.reference == "C900")
+        .count();
+    assert_eq!(
+        c900_count, 1,
+        "temporary staging footprint must not remain on the board"
+    );
+    let repaired = live_footprint(&ipc, &board, "C900");
+    assert_eq!(repaired.id, clean.id, "live footprint KIID must survive");
+    assert_eq!(repaired.layer, BoardLayer::BlBCu as i32);
+    assert_eq!(repaired.locked, LockedState::LsLocked as i32);
+    assert!(
+        (repaired.orientation.unwrap_or_default().value_degrees
+            - clean.orientation.unwrap_or_default().value_degrees)
+            .abs()
+            < 1e-6
+    );
+
+    let extract_pads = |fp: &kiapi::board::types::FootprintInstance| {
+        let mut pads: Vec<Pad> = fp
+            .definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| copperpour_ipc::builders::any_is(child, "kiapi.board.types.Pad"))
+            .map(|child| Pad::decode(child.value.as_slice()).unwrap())
+            .collect();
+        pads.sort_by(|a, b| a.number.cmp(&b.number));
+        pads
+    };
+    let clean_pads = extract_pads(&clean);
+    let repaired_pads = extract_pads(&repaired);
+    assert_eq!(repaired_pads.len(), clean_pads.len());
+    for (cp, rp) in clean_pads.iter().zip(&repaired_pads) {
+        assert_eq!(rp.number, cp.number);
+        assert_eq!(rp.id, cp.id, "pad {} KIID", cp.number);
+        assert_eq!(rp.net, cp.net, "pad {} net", cp.number);
+        assert_eq!(rp.locked, cp.locked, "pad {} lock", cp.number);
+        assert_eq!(rp.position, cp.position, "pad {} position", cp.number);
+        let mut cl = cp.pad_stack.as_ref().unwrap().layers.clone();
+        let mut rl = rp.pad_stack.as_ref().unwrap().layers.clone();
+        cl.sort_unstable();
+        rl.sort_unstable();
+        assert_eq!(rl, cl, "pad {} layers", cp.number);
+        assert_eq!(
+            rp.pad_stack.as_ref().unwrap().angle,
+            cp.pad_stack.as_ref().unwrap().angle,
+            "pad {} angle",
+            cp.number
+        );
+    }
+
+    let shape_summary = |fp: &kiapi::board::types::FootprintInstance| {
+        let mut shapes: Vec<(i32, Vec<u8>)> = fp
+            .definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| {
+                copperpour_ipc::builders::any_is(child, "kiapi.board.types.BoardGraphicShape")
+            })
+            .map(|child| {
+                let mut shape = BoardGraphicShape::decode(child.value.as_slice()).unwrap();
+                shape.id = None;
+                shape.parent = None;
+                (shape.layer, shape.encode_to_vec())
+            })
+            .collect();
+        shapes.sort();
+        shapes
+    };
+    assert_eq!(shape_summary(&repaired), shape_summary(&clean));
+
+    assert_eq!(repaired.reference_field, clean.reference_field);
+    assert_eq!(repaired.value_field, clean.value_field);
+
+    let board_texts = |fp: &kiapi::board::types::FootprintInstance| -> Vec<BoardText> {
+        fp.definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| copperpour_ipc::builders::any_is(child, "kiapi.board.types.BoardText"))
+            .map(|child| BoardText::decode(child.value.as_slice()).unwrap())
+            .collect()
+    };
+    let clean_texts = board_texts(&clean);
+    assert!(
+        !clean_texts.is_empty(),
+        "C_0603 baseline must carry BoardText"
+    );
+    assert_eq!(board_texts(&repaired), clean_texts);
+
+    let models = |fp: &kiapi::board::types::FootprintInstance| -> Vec<Footprint3DModel> {
+        fp.definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| {
+                copperpour_ipc::builders::any_is(child, "kiapi.board.types.Footprint3DModel")
+            })
+            .map(|child| Footprint3DModel::decode(child.value.as_slice()).unwrap())
+            .collect()
+    };
+    let clean_models = models(&clean);
+    assert!(
+        !clean_models.is_empty(),
+        "C_0603 baseline must carry 3D model"
+    );
+    assert_eq!(models(&repaired), clean_models);
+
+    let followup = tool_body(&mcp.tool(
+        "repair_corrupted_footprints",
+        json!({ "board": board, "references": ["C900"], "dry_run": true }),
+    ));
+    assert_eq!(followup["status"], "noop", "{followup}");
+}
