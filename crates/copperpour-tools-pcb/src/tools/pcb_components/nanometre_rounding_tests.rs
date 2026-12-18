@@ -1207,50 +1207,113 @@ async fn corrupted_footprint_kicad(
 }
 
 #[tokio::test]
-async fn c2_pad_metadata_back_side_repair_refuses_before_mutation() {
+async fn c2_pad_metadata_back_side_repair_flips_via_kicad_and_preserves_offset() {
     let fixture =
         include_str!("../../../../copperpour-core/tests/fixtures/issue_85_pad_offset.kicad_mod");
-    for (capture, expected_status) in [
-        (
-            include_bytes!("../../../../copperpour-core/tests/fixtures/issue_85_pad_Q1.ipc.bin")
-                .as_slice(),
-            "ready",
-        ),
-        (
-            include_bytes!("../../../../copperpour-core/tests/fixtures/issue_85_pad_Q10.ipc.bin")
-                .as_slice(),
-            "conflict",
-        ),
+    let q1_bytes =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/issue_85_pad_Q1.ipc.bin");
+    let q10_bytes =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/issue_85_pad_Q10.ipc.bin");
+
+    let pad_1_drill_offset_y = |fp: &FootprintInstance| -> i64 {
+        fp.definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| any_is(item, "kiapi.board.types.Pad"))
+            .map(|item| Pad::decode(item.value.as_slice()).unwrap())
+            .find(|pad| pad.number == "1")
+            .unwrap()
+            .pad_stack
+            .unwrap()
+            .copper_layers[0]
+            .offset
+            .unwrap()
+            .y_nm
+    };
+
+    for (capture, on_back, expected_offset_y) in [
+        (q1_bytes.as_slice(), false, 400_000),
+        (q10_bytes.as_slice(), true, -400_000),
     ] {
-        let (_dir, board, store, _server, handler) =
-            corrupted_footprint_kicad(None, Some((fixture, capture))).await;
-        let before = store.lock().unwrap().items.clone();
-        let response = handler
-            .handle_message(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "repair_corrupted_footprints",
-                    "arguments": { "board": board, "dry_run": true }
-                }
-            }))
-            .await
-            .unwrap();
-        let result: serde_json::Value = serde_json::from_str(
-            response.result.unwrap()["content"][0]["text"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(result["status"], expected_status, "{result}");
-        if expected_status == "conflict" {
-            assert_eq!(
-                result["diagnostics"][0]["code"],
-                "unsupported_library_footprint"
-            );
+        let oracle = FootprintInstance::decode(capture).unwrap();
+        let expected_layer = oracle.layer;
+        let (dir, board, corrupted) = corrupt_from_capture(fixture, capture, "fp-q");
+        let id = corrupted.id.clone();
+        let mut flipped_oracle = oracle.clone();
+        flipped_oracle.id = id;
+        let mut oracles = std::collections::HashMap::new();
+        if on_back {
+            oracles.insert("fp-q".to_string(), flipped_oracle);
         }
-        assert_eq!(store.lock().unwrap().items, before);
+        // Keep the original corrupted item before dry-run.
+        let before = pack_any(&corrupted, "kiapi.board.types.FootprintInstance");
+        let (state, _server, handler) = spawn_repair_mock(
+            &board,
+            vec![pack_any(&corrupted, "kiapi.board.types.FootprintInstance")],
+            RepairMockConfig {
+                version: (10, 0, 8),
+                copper_layers: 4,
+                flipped_oracles: oracles,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let (dry_err, dry_out) = call_repair(
+            &handler,
+            1,
+            json!({ "board": board.to_string_lossy(), "dry_run": true }),
+        )
+        .await;
+        assert!(!dry_err, "{dry_out}");
+        assert_eq!(dry_out["status"], "ready", "{dry_out}");
+        assert_eq!(state.lock().unwrap().items, vec![before]);
+        assert!(state.lock().unwrap().flip_calls.is_empty());
+        assert!(state.lock().unwrap().update_batches.is_empty());
+
+        let rev = dry_out["plan_revision"].as_str().unwrap();
+        let (app_err, app_out) = call_repair(
+            &handler,
+            2,
+            json!({
+                "board": board.to_string_lossy(),
+                "dry_run": false,
+                "expected_plan_revision": rev
+            }),
+        )
+        .await;
+        assert!(!app_err, "{app_out}");
+        assert_eq!(app_out["status"], "applied", "{app_out}");
+
+        {
+            let mock = state.lock().unwrap();
+            assert_eq!(mock.begin_commits, 1);
+            assert_eq!(
+                mock.end_commits,
+                vec![kiapi::common::commands::CommitAction::CmaCommit as i32]
+            );
+            if on_back {
+                assert_eq!(mock.flip_calls.len(), 1);
+                assert_eq!(
+                    mock.flip_calls[0].direction(),
+                    kiapi::board::commands::BoardFlipDirection::BfdTopBottom
+                );
+                assert_eq!(mock.update_batches.len(), 2);
+                let staged = &mock.update_batches[0][0];
+                assert_eq!(staged.layer, kiapi::board::types::BoardLayer::BlFCu as i32);
+                // Q10 is captured at 37° per issue_85_pad_metadata.README.md.
+                assert_eq!(staged.orientation.unwrap_or_default().value_degrees, -37.0);
+            } else {
+                assert!(mock.flip_calls.is_empty());
+                assert_eq!(mock.update_batches.len(), 1);
+            }
+            let held = FootprintInstance::decode(mock.items[0].value.as_slice()).unwrap();
+            assert_eq!(held.layer, expected_layer);
+            assert_eq!(pad_1_drill_offset_y(&held), expected_offset_y);
+        }
+        drop(dir);
     }
 }
 
@@ -1797,4 +1860,1117 @@ async fn place_component_refuses_a_malformed_net_tie_group() {
         "{text}"
     );
     assert!(store.lock().unwrap().items.is_empty());
+}
+
+// ─── #1657: back-side repair_corrupted_footprints via native FlipItems ────
+
+#[derive(Default)]
+struct RepairMockConfig {
+    version: (u32, u32, u32),
+    copper_layers: u32,
+    fail_enabled_layers: bool,
+    begin_commit_unhandled: bool,
+    flip_unhandled: bool,
+    flip_returns_front_layer: bool,
+    fail_drop_commit: bool,
+    leave_on_front_after_final_update: bool,
+    /// Optional authentic KiCad flipped footprint returned by `FlipItems` per KIID.
+    flipped_oracles: std::collections::HashMap<String, FootprintInstance>,
+}
+
+struct RepairMockState {
+    items: Vec<prost_types::Any>,
+    snapshot_before_commit: Option<Vec<prost_types::Any>>,
+    begin_commits: usize,
+    end_commits: Vec<i32>,
+    update_batches: Vec<Vec<FootprintInstance>>,
+    flip_calls: Vec<kiapi::board::commands::FlipItems>,
+    enabled_layers_calls: usize,
+}
+
+fn corrupt_from_capture(
+    source: &str,
+    capture: &[u8],
+    kiid: &str,
+) -> (tempfile::TempDir, std::path::PathBuf, FootprintInstance) {
+    let mut fp = FootprintInstance::decode(capture).unwrap();
+    let id = fp.definition.as_ref().unwrap().id.as_ref().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (board, _) = issue_318_fixture(dir.path(), &id.library_nickname, &id.entry_name, source);
+    fp.id = Some(kiapi::common::types::Kiid {
+        value: kiid.to_string(),
+    });
+    corrupt_footprint_in_place(&mut fp);
+    (dir, board, fp)
+}
+
+fn corrupt_footprint_in_place(fp: &mut FootprintInstance) {
+    let def = fp.definition.as_mut().unwrap();
+    let shape_idx = def
+        .items
+        .iter()
+        .position(|item| any_is(item, "kiapi.board.types.BoardGraphicShape"))
+        .unwrap();
+    def.items.remove(shape_idx);
+    let phantom = Pad {
+        id: Some(kiapi::common::types::Kiid {
+            value: "phantom-1".to_string(),
+        }),
+        number: String::new(),
+        pad_stack: Some(kiapi::board::types::PadStack {
+            copper_layers: vec![],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    def.items.push(pack_any(&phantom, "kiapi.board.types.Pad"));
+}
+
+async fn spawn_repair_mock(
+    board: &Path,
+    initial_items: Vec<prost_types::Any>,
+    config: RepairMockConfig,
+) -> (
+    Arc<Mutex<RepairMockState>>,
+    crate::test_support::MockIpcServer,
+    crate::mcp::handler::McpHandler,
+) {
+    use crate::tools::pcb_board::board_mock::item_kiid;
+    use kiapi::common::{
+        commands, types::KiCadObjectType as Kot, ApiResponse, ApiResponseStatus, ApiStatusCode,
+    };
+
+    let board_path = board.display().to_string();
+    let state = Arc::new(Mutex::new(RepairMockState {
+        items: initial_items,
+        snapshot_before_commit: None,
+        begin_commits: 0,
+        end_commits: Vec::new(),
+        update_batches: Vec::new(),
+        flip_calls: Vec::new(),
+        enabled_layers_calls: 0,
+    }));
+    let state_in_mock = state.clone();
+    let ok_response = |body: Option<prost_types::Any>| ApiResponse {
+        status: Some(ApiResponseStatus {
+            status: ApiStatusCode::AsOk as i32,
+            error_message: String::new(),
+        }),
+        header: None,
+        message: body,
+    };
+    let err_response = |code: ApiStatusCode, message: &str| ApiResponse {
+        status: Some(ApiResponseStatus {
+            status: code as i32,
+            error_message: message.to_string(),
+        }),
+        header: None,
+        message: None,
+    };
+    let ok_item_status = || {
+        Some(commands::ItemStatus {
+            code: commands::ItemStatusCode::IscOk as i32,
+            error_message: String::new(),
+        })
+    };
+
+    let server = crate::test_support::MockIpcServer::spawn("repair-backside", move |request| {
+        let cmd = request.message.expect("request must pack a command");
+        let url = cmd.type_url.as_str();
+        let mut st = state_in_mock.lock().unwrap();
+
+        if url.ends_with("GetOpenDocuments") {
+            return ok_response(Some(pack_any(
+                &commands::GetOpenDocumentsResponse {
+                    documents: vec![crate::tools::pcb_board::board_mock::board_document(
+                        &board_path,
+                    )],
+                },
+                "kiapi.common.commands.GetOpenDocumentsResponse",
+            )));
+        }
+        if url.ends_with("GetVersion") {
+            let (major, minor, patch) = config.version;
+            return ok_response(Some(pack_any(
+                &commands::GetVersionResponse {
+                    version: Some(kiapi::common::types::KiCadVersion {
+                        major,
+                        minor,
+                        patch,
+                        full_version: format!("{major}.{minor}.{patch}"),
+                    }),
+                },
+                "kiapi.common.commands.GetVersionResponse",
+            )));
+        }
+        if url.ends_with("GetBoardEnabledLayers") {
+            st.enabled_layers_calls += 1;
+            if config.fail_enabled_layers {
+                return err_response(ApiStatusCode::AsUnknown, "failed to read enabled layers");
+            }
+            let layers = match config.copper_layers {
+                4 => vec![
+                    kiapi::board::types::BoardLayer::BlFCu as i32,
+                    kiapi::board::types::BoardLayer::BlIn1Cu as i32,
+                    kiapi::board::types::BoardLayer::BlIn2Cu as i32,
+                    kiapi::board::types::BoardLayer::BlBCu as i32,
+                ],
+                _ => vec![
+                    kiapi::board::types::BoardLayer::BlFCu as i32,
+                    kiapi::board::types::BoardLayer::BlBCu as i32,
+                ],
+            };
+            return ok_response(Some(pack_any(
+                &kiapi::board::commands::BoardEnabledLayersResponse {
+                    copper_layer_count: config.copper_layers.max(2),
+                    layers,
+                },
+                "kiapi.board.commands.BoardEnabledLayersResponse",
+            )));
+        }
+        if url.ends_with("SaveDocumentToString") {
+            let req = commands::SaveDocumentToString::decode(cmd.value.as_slice()).unwrap();
+            return ok_response(Some(pack_any(
+                &commands::SavedDocumentResponse {
+                    document: req.document,
+                    contents: "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n".to_string(),
+                },
+                "kiapi.common.commands.SavedDocumentResponse",
+            )));
+        }
+        if url.ends_with("BeginCommit") {
+            if config.begin_commit_unhandled {
+                return err_response(
+                    ApiStatusCode::AsUnhandled,
+                    "BeginCommit is not handled by this endpoint",
+                );
+            }
+            st.begin_commits += 1;
+            st.snapshot_before_commit = Some(st.items.clone());
+            return ok_response(Some(pack_any(
+                &commands::BeginCommitResponse {
+                    id: Some(kiapi::common::types::Kiid {
+                        value: "repair-commit".to_string(),
+                    }),
+                },
+                "kiapi.common.commands.BeginCommitResponse",
+            )));
+        }
+        if url.ends_with("EndCommit") {
+            let req = commands::EndCommit::decode(cmd.value.as_slice()).unwrap();
+            st.end_commits.push(req.action);
+            if req.action == commands::CommitAction::CmaDrop as i32 {
+                if config.fail_drop_commit {
+                    return err_response(ApiStatusCode::AsUnknown, "drop commit failed");
+                }
+                if let Some(snapshot) = st.snapshot_before_commit.take() {
+                    st.items = snapshot;
+                }
+            } else {
+                st.snapshot_before_commit = None;
+            }
+            return ok_response(Some(pack_any(
+                &commands::EndCommitResponse {},
+                "kiapi.common.commands.EndCommitResponse",
+            )));
+        }
+        if url.ends_with("GetItems") {
+            let req = commands::GetItems::decode(cmd.value.as_slice()).unwrap();
+            let wants = |kind: Kot| req.types.contains(&(kind as i32));
+            let items = st
+                .items
+                .iter()
+                .filter(|item| {
+                    (wants(Kot::KotPcbFootprint)
+                        && any_is(item, "kiapi.board.types.FootprintInstance"))
+                        || (wants(Kot::KotPcbGroup) && any_is(item, "kiapi.board.types.Group"))
+                })
+                .cloned()
+                .collect();
+            return ok_response(Some(pack_any(
+                &commands::GetItemsResponse {
+                    header: None,
+                    status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                    items,
+                },
+                "kiapi.common.commands.GetItemsResponse",
+            )));
+        }
+        if url.ends_with("UpdateItems") {
+            let req = commands::UpdateItems::decode(cmd.value.as_slice()).unwrap();
+            let batch_index = st.update_batches.len();
+            let decoded_batch: Vec<FootprintInstance> = req
+                .items
+                .iter()
+                .map(|any| FootprintInstance::decode(any.value.as_slice()).unwrap())
+                .collect();
+            st.update_batches.push(decoded_batch);
+            let mut updated_items = Vec::new();
+            for mut item in req.items {
+                if config.leave_on_front_after_final_update && batch_index >= 1 {
+                    let mut fp = FootprintInstance::decode(item.value.as_slice()).unwrap();
+                    fp.layer = kiapi::board::types::BoardLayer::BlFCu as i32;
+                    item = pack_any(&fp, "kiapi.board.types.FootprintInstance");
+                }
+                let id = item_kiid(&item);
+                if let Some(slot) = st
+                    .items
+                    .iter_mut()
+                    .find(|existing| item_kiid(existing) == id)
+                {
+                    *slot = item.clone();
+                }
+                updated_items.push(commands::ItemUpdateResult {
+                    status: ok_item_status(),
+                    item: Some(item),
+                });
+            }
+            return ok_response(Some(pack_any(
+                &commands::UpdateItemsResponse {
+                    header: None,
+                    status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                    updated_items,
+                },
+                "kiapi.common.commands.UpdateItemsResponse",
+            )));
+        }
+        if url.ends_with("kiapi.board.commands.FlipItems") {
+            let req = kiapi::board::commands::FlipItems::decode(cmd.value.as_slice()).unwrap();
+            st.flip_calls.push(req.clone());
+            if config.flip_unhandled {
+                return err_response(
+                    ApiStatusCode::AsUnhandled,
+                    "FlipItems is not handled by this endpoint",
+                );
+            }
+            let mut flipped_items = Vec::new();
+            for kiid in req.items {
+                let flipped = if config.flip_returns_front_layer {
+                    let slot = st
+                        .items
+                        .iter()
+                        .find(|item| item_kiid(item).as_deref() == Some(kiid.value.as_str()))
+                        .unwrap();
+                    let mut fp = FootprintInstance::decode(slot.value.as_slice()).unwrap();
+                    fp.layer = kiapi::board::types::BoardLayer::BlFCu as i32;
+                    pack_any(&fp, "kiapi.board.types.FootprintInstance")
+                } else if let Some(oracle) = config.flipped_oracles.get(&kiid.value) {
+                    pack_any(oracle, "kiapi.board.types.FootprintInstance")
+                } else {
+                    let slot = st
+                        .items
+                        .iter()
+                        .find(|item| item_kiid(item).as_deref() == Some(kiid.value.as_str()))
+                        .unwrap();
+                    let mut fp = FootprintInstance::decode(slot.value.as_slice()).unwrap();
+                    fp.layer = kiapi::board::types::BoardLayer::BlBCu as i32;
+                    pack_any(&fp, "kiapi.board.types.FootprintInstance")
+                };
+                if let Some(slot) = st
+                    .items
+                    .iter_mut()
+                    .find(|item| item_kiid(item).as_deref() == Some(kiid.value.as_str()))
+                {
+                    *slot = flipped.clone();
+                }
+                flipped_items.push(kiapi::board::commands::ItemFlipResult {
+                    status: ok_item_status(),
+                    item: Some(flipped),
+                });
+            }
+            return ok_response(Some(pack_any(
+                &kiapi::board::commands::FlipItemsResponse {
+                    header: None,
+                    status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                    flipped_items,
+                },
+                "kiapi.board.commands.FlipItemsResponse",
+            )));
+        }
+        err_response(
+            ApiStatusCode::AsUnhandled,
+            &format!("unexpected command: {url}"),
+        )
+    });
+
+    let handler = crate::test_handler(crate::tools::ServerConfig {
+        ipc_address: server.address().to_string(),
+        eager_toolsets: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    (state, server, handler)
+}
+
+async fn call_repair(
+    handler: &crate::mcp::handler::McpHandler,
+    id: u64,
+    arguments: Value,
+) -> (bool, Value) {
+    let result = handler
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "repair_corrupted_footprints", "arguments": arguments }
+        }))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let text = result["content"][0]["text"].as_str().unwrap_or("{}");
+    let body = serde_json::from_str(text).unwrap_or_else(|_| json!({ "text": text }));
+    (is_error, body)
+}
+
+fn write_library(dir: &Path, nickname: &str, entry: &str, source: &str) {
+    let pretty = dir.join(format!("{nickname}.pretty"));
+    std::fs::create_dir_all(&pretty).unwrap();
+    std::fs::write(pretty.join(format!("{entry}.kicad_mod")), source).unwrap();
+}
+
+fn corrupted_c0603_back_90() -> (FootprintInstance, FootprintInstance) {
+    let oracle_bytes =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/c_0603_loaded_back_90.ipc.bin");
+    let mut oracle = FootprintInstance::decode(oracle_bytes.as_slice()).unwrap();
+    oracle.id = Some(kiapi::common::types::Kiid {
+        value: "back-c0603".to_string(),
+    });
+    let mut corrupted = oracle.clone();
+    corrupted.locked = kiapi::common::types::LockedState::LsLocked as i32;
+    let def = corrupted.definition.as_mut().unwrap();
+    for item in &mut def.items {
+        if !any_is(item, "kiapi.board.types.Pad") {
+            continue;
+        }
+        let mut pad = Pad::decode(item.value.as_slice()).unwrap();
+        if pad.number == "1" {
+            pad.net = Some(copperpour_ipc::builders::net("SIG", 1));
+        } else if pad.number == "2" {
+            pad.locked = kiapi::common::types::LockedState::LsLocked as i32;
+        }
+        *item = pack_any(&pad, "kiapi.board.types.Pad");
+    }
+    corrupt_footprint_in_place(&mut corrupted);
+    (corrupted, oracle)
+}
+
+fn pad_layers(pad: &Pad) -> Vec<i32> {
+    let mut layers: Vec<i32> = pad
+        .pad_stack
+        .as_ref()
+        .map(|stack| stack.layers.clone())
+        .unwrap_or_default();
+    layers.sort_unstable();
+    layers
+}
+
+#[tokio::test]
+async fn back_side_repair_stages_front_flips_and_merges_in_one_commit() {
+    use kiapi::board::types::{BoardGraphicShape, BoardLayer};
+
+    let c0603_src = include_str!(
+        "../../../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+    );
+    let q1_src =
+        include_str!("../../../../copperpour-core/tests/fixtures/issue_85_pad_offset.kicad_mod");
+    let q1_capture =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/issue_85_pad_Q1.ipc.bin");
+
+    let (corrupted_back, oracle_back) = corrupted_c0603_back_90();
+    let original_non_shapes: Vec<prost_types::Any> = corrupted_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| {
+            !any_is(child, "kiapi.board.types.Pad")
+                && !any_is(child, "kiapi.board.types.BoardGraphicShape")
+        })
+        .cloned()
+        .collect();
+    assert!(!original_non_shapes.is_empty());
+    let orig_pad_1 = corrupted_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| any_is(child, "kiapi.board.types.Pad"))
+        .map(|child| Pad::decode(child.value.as_slice()).unwrap())
+        .find(|pad| pad.number == "1")
+        .unwrap();
+    let orig_pad_2 = corrupted_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| any_is(child, "kiapi.board.types.Pad"))
+        .map(|child| Pad::decode(child.value.as_slice()).unwrap())
+        .find(|pad| pad.number == "2")
+        .unwrap();
+
+    let mut corrupted_front = FootprintInstance::decode(q1_capture.as_slice()).unwrap();
+    corrupted_front.id = Some(kiapi::common::types::Kiid {
+        value: "front-q1".to_string(),
+    });
+    corrupt_footprint_in_place(&mut corrupted_front);
+
+    let dir = tempfile::tempdir().unwrap();
+    let back_id = corrupted_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .id
+        .as_ref()
+        .unwrap();
+    let front_id = corrupted_front
+        .definition
+        .as_ref()
+        .unwrap()
+        .id
+        .as_ref()
+        .unwrap();
+    write_library(
+        dir.path(),
+        &back_id.library_nickname,
+        &back_id.entry_name,
+        c0603_src,
+    );
+    write_library(
+        dir.path(),
+        &front_id.library_nickname,
+        &front_id.entry_name,
+        q1_src,
+    );
+    std::fs::write(
+        dir.path().join("fp-lib-table"),
+        format!(
+            "(fp_lib_table\n  (version 7)\n  \
+             (lib (name \"{}\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/{}.pretty\")(options \"\")(descr \"\"))\n  \
+             (lib (name \"{}\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/{}.pretty\")(options \"\")(descr \"\")))\n",
+            back_id.library_nickname,
+            back_id.library_nickname,
+            front_id.library_nickname,
+            front_id.library_nickname,
+        ),
+    )
+    .unwrap();
+    let board = dir.path().join("board.kicad_pcb");
+    std::fs::write(
+        &board,
+        "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n",
+    )
+    .unwrap();
+
+    let mut oracles = std::collections::HashMap::new();
+    oracles.insert("back-c0603".to_string(), oracle_back);
+    let initial = vec![
+        pack_any(&corrupted_back, "kiapi.board.types.FootprintInstance"),
+        pack_any(&corrupted_front, "kiapi.board.types.FootprintInstance"),
+    ];
+    let (state, _server, handler) = spawn_repair_mock(
+        &board,
+        initial.clone(),
+        RepairMockConfig {
+            version: (10, 0, 8),
+            copper_layers: 4,
+            flipped_oracles: oracles,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // 1. Dry-run writes nothing.
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    assert_eq!(dry_out["status"], "ready", "{dry_out}");
+    assert_eq!(dry_out["candidate_count"], 2, "{dry_out}");
+    assert_eq!(state.lock().unwrap().items, initial);
+    assert_eq!(state.lock().unwrap().begin_commits, 0);
+
+    // 2. Stale expected_plan_revision returns conflict without mutating.
+    let (stale_err, stale_out) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": "0".repeat(64)
+        }),
+    )
+    .await;
+    assert!(!stale_err, "{stale_out}");
+    assert_eq!(stale_out["status"], "conflict", "{stale_out}");
+    assert_eq!(stale_out["diagnostics"][0]["code"], "stale_plan_revision");
+    assert_eq!(state.lock().unwrap().begin_commits, 0);
+
+    // 3. Apply runs all 3 steps inside one commit.
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+    let (app_err, app_out) = call_repair(
+        &handler,
+        3,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(!app_err, "{app_out}");
+    assert_eq!(app_out["status"], "applied", "{app_out}");
+    assert_eq!(app_out["repaired_count"], 2, "{app_out}");
+
+    let mock = state.lock().unwrap();
+    assert_eq!(mock.begin_commits, 1);
+    assert_eq!(
+        mock.end_commits,
+        vec![kiapi::common::commands::CommitAction::CmaCommit as i32]
+    );
+    assert_eq!(mock.update_batches.len(), 2);
+
+    // Step 1: only back-side footprint staged on F.Cu at 90 deg (negating
+    // c_0603_loaded_back_90's captured -90 deg), net-free, unlocked.
+    assert_eq!(mock.update_batches[0].len(), 1);
+    let staged = &mock.update_batches[0][0];
+    assert_eq!(staged.id.as_ref().unwrap().value, "back-c0603");
+    assert_eq!(staged.layer, BoardLayer::BlFCu as i32);
+    assert_eq!(staged.orientation.unwrap().value_degrees, 90.0);
+    assert_eq!(
+        staged.locked,
+        kiapi::common::types::LockedState::LsUnlocked as i32
+    );
+    for child in &staged.definition.as_ref().unwrap().items {
+        assert!(
+            any_is(child, "kiapi.board.types.Pad")
+                || any_is(child, "kiapi.board.types.BoardGraphicShape"),
+            "staged front item must omit non-shapes, got {}",
+            child.type_url
+        );
+        if any_is(child, "kiapi.board.types.Pad") {
+            let pad = Pad::decode(child.value.as_slice()).unwrap();
+            assert!(pad.net.as_ref().is_none_or(|net| net.name.is_empty()));
+            assert_eq!(
+                pad_layers(&pad),
+                vec![
+                    BoardLayer::BlFCu as i32,
+                    BoardLayer::BlFPaste as i32,
+                    BoardLayer::BlFMask as i32
+                ]
+            );
+        }
+    }
+
+    // Step 2: FlipItems(BfdTopBottom) called with exact back-side KIID only.
+    assert_eq!(mock.flip_calls.len(), 1);
+    assert_eq!(
+        mock.flip_calls[0].direction(),
+        kiapi::board::commands::BoardFlipDirection::BfdTopBottom
+    );
+    assert_eq!(
+        mock.flip_calls[0]
+            .items
+            .iter()
+            .map(|id| id.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["back-c0603"]
+    );
+
+    // Step 3: final update carries both front and back merged items.
+    assert_eq!(mock.update_batches[1].len(), 2);
+    let final_back = mock.update_batches[1]
+        .iter()
+        .find(|fp| fp.id.as_ref().unwrap().value == "back-c0603")
+        .unwrap();
+    assert_eq!(final_back.layer, BoardLayer::BlBCu as i32);
+    assert_eq!(final_back.orientation.unwrap().value_degrees, -90.0);
+    assert_eq!(
+        final_back.locked,
+        kiapi::common::types::LockedState::LsLocked as i32
+    );
+    assert_eq!(final_back.reference_field, corrupted_back.reference_field);
+    assert_eq!(final_back.value_field, corrupted_back.value_field);
+
+    let final_non_shapes: Vec<prost_types::Any> = final_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| {
+            !any_is(child, "kiapi.board.types.Pad")
+                && !any_is(child, "kiapi.board.types.BoardGraphicShape")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(final_non_shapes, original_non_shapes);
+
+    let final_pads: Vec<Pad> = final_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| any_is(child, "kiapi.board.types.Pad"))
+        .map(|child| Pad::decode(child.value.as_slice()).unwrap())
+        .collect();
+    assert_eq!(final_pads.len(), 2);
+    for pad in &final_pads {
+        assert_eq!(
+            pad_layers(pad),
+            vec![
+                BoardLayer::BlBCu as i32,
+                BoardLayer::BlBPaste as i32,
+                BoardLayer::BlBMask as i32
+            ]
+        );
+    }
+    let pad_1 = final_pads.iter().find(|pad| pad.number == "1").unwrap();
+    let pad_2 = final_pads.iter().find(|pad| pad.number == "2").unwrap();
+    assert_eq!(pad_1.id, orig_pad_1.id);
+    assert_eq!(pad_1.net.as_ref().unwrap().name, "SIG");
+    assert_eq!(pad_2.id, orig_pad_2.id);
+    assert_eq!(
+        pad_2.locked,
+        kiapi::common::types::LockedState::LsLocked as i32
+    );
+
+    let mut shape_layers: Vec<i32> = final_back
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| any_is(child, "kiapi.board.types.BoardGraphicShape"))
+        .map(|child| {
+            BoardGraphicShape::decode(child.value.as_slice())
+                .unwrap()
+                .layer
+        })
+        .collect();
+    shape_layers.sort_unstable();
+    assert_eq!(
+        shape_layers,
+        vec![
+            BoardLayer::BlBSilkS as i32,
+            BoardLayer::BlBSilkS as i32,
+            BoardLayer::BlBCrtYd as i32,
+            BoardLayer::BlBFab as i32,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn back_side_repair_on_kicad_10_0_5_returns_unsupported_and_rolls_back() {
+    let source = include_str!(
+        "../../../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+    );
+    let capture =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/c_0603_loaded_back_90.ipc.bin");
+    let (_dir, board, corrupted) = corrupt_from_capture(source, capture, "back-c0603");
+    let before = pack_any(&corrupted, "kiapi.board.types.FootprintInstance");
+
+    let (state, _server, handler) = spawn_repair_mock(
+        &board,
+        vec![before.clone()],
+        RepairMockConfig {
+            version: (10, 0, 5),
+            copper_layers: 4,
+            flip_unhandled: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let reporter = crate::test_support::RecordingCaptureSink::install(&handler);
+
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+
+    let (is_error, body) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    let error = &body["error"];
+    assert_eq!(error["kind"], "unsupported_capability", "{body}");
+    assert_eq!(
+        error["capability"], "repair_corrupted_footprints on B.Cu",
+        "{body}"
+    );
+    assert_eq!(error["kicad_version"], "10.0.5", "{body}");
+    let mock = state.lock().unwrap();
+    assert_eq!(
+        mock.end_commits,
+        vec![kiapi::common::commands::CommitAction::CmaDrop as i32]
+    );
+    assert_eq!(mock.items, vec![before]);
+    assert!(reporter.captured().is_empty(), "{:?}", reporter.captured());
+}
+
+#[tokio::test]
+async fn back_side_repair_rollback_failure_returns_ipc_outcome_unknown() {
+    let source = include_str!(
+        "../../../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+    );
+    let capture =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/c_0603_loaded_back_90.ipc.bin");
+    let (_dir, board, corrupted) = corrupt_from_capture(source, capture, "back-c0603");
+    let (_state, _server, handler) = spawn_repair_mock(
+        &board,
+        vec![pack_any(&corrupted, "kiapi.board.types.FootprintInstance")],
+        RepairMockConfig {
+            version: (10, 0, 5),
+            copper_layers: 4,
+            flip_unhandled: true,
+            fail_drop_commit: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+
+    let (is_error, body) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "ipc_outcome_unknown", "{body}");
+}
+
+#[tokio::test]
+async fn back_side_repair_post_commit_layer_mismatch_is_uncertain_and_captured() {
+    let source = include_str!(
+        "../../../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+    );
+    let capture =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/c_0603_loaded_back_90.ipc.bin");
+    let (_dir, board, corrupted) = corrupt_from_capture(source, capture, "back-c0603");
+    let reference = super::footprint_instance_reference(&corrupted);
+    let oracle = {
+        let mut fp = FootprintInstance::decode(capture.as_slice()).unwrap();
+        fp.id = corrupted.id.clone();
+        fp
+    };
+    let mut oracles = std::collections::HashMap::new();
+    oracles.insert("back-c0603".to_string(), oracle);
+
+    let (_state, _server, handler) = spawn_repair_mock(
+        &board,
+        vec![pack_any(&corrupted, "kiapi.board.types.FootprintInstance")],
+        RepairMockConfig {
+            version: (10, 0, 8),
+            copper_layers: 4,
+            leave_on_front_after_final_update: true,
+            flipped_oracles: oracles,
+            ..Default::default()
+        },
+    )
+    .await;
+    let reporter = crate::test_support::RecordingCaptureSink::install(&handler);
+
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+
+    let (is_error, body) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    assert_eq!(
+        body["error"]["kind"], "mutation_outcome_uncertain",
+        "{body}"
+    );
+    let text = body["message"].as_str().unwrap();
+    assert!(text.contains(&reference), "{text}");
+    assert!(text.contains("Ctrl-Z"), "{text}");
+    assert_eq!(reporter.captured().len(), 1, "{:?}", reporter.captured());
+}
+
+#[tokio::test]
+async fn back_side_custom_padstack_repair_trims_to_board_copper_layers() {
+    use kiapi::board::types::BoardLayer;
+
+    let source = include_str!(
+        "../../../../copperpour-core/tests/fixtures/padstacks_custom_kicad10.kicad_mod"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (board, lib_id) = issue_318_fixture(
+        dir.path(),
+        "custom-padstack",
+        "PinHeader_1x03_P2.54mm_Vertical",
+        source,
+    );
+    let prepared = crate::tools::pcb_components::PreparedFootprintPlacement::from_library_for_ipc(
+        source,
+        &lib_id,
+        "J2",
+        Some("PinHeader_1x03_P2.54mm_Vertical"),
+        20.0,
+        30.0,
+        90.0,
+        "B.Cu",
+    )
+    .unwrap();
+    let built = prepared
+        .ipc_item(&lib_id, "J2", 20.0, 30.0, Default::default())
+        .unwrap();
+    let mut corrupted = FootprintInstance::decode(built.value.as_slice()).unwrap();
+    corrupted.id = Some(kiapi::common::types::Kiid {
+        value: "fp-j2".to_string(),
+    });
+    corrupted.layer = BoardLayer::BlBCu as i32;
+    corrupted.orientation = Some(kiapi::common::types::Angle {
+        value_degrees: 90.0,
+    });
+    corrupt_footprint_in_place(&mut corrupted);
+
+    // 1. Success path: trims staged F.Cu padstack to the 4 board copper layers.
+    let (state, _server, handler) = spawn_repair_mock(
+        &board,
+        vec![pack_any(&corrupted, "kiapi.board.types.FootprintInstance")],
+        RepairMockConfig {
+            version: (10, 0, 8),
+            copper_layers: 4,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    assert_eq!(dry_out["status"], "ready", "{dry_out}");
+    assert_eq!(state.lock().unwrap().enabled_layers_calls, 1);
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+
+    let (app_err, app_out) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(!app_err, "{app_out}");
+    assert_eq!(app_out["status"], "applied", "{app_out}");
+
+    {
+        let mock = state.lock().unwrap();
+        assert_eq!(mock.enabled_layers_calls, 2);
+        let staged = &mock.update_batches[0][0];
+        let pad_1 = staged
+            .definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| any_is(child, "kiapi.board.types.Pad"))
+            .map(|child| Pad::decode(child.value.as_slice()).unwrap())
+            .find(|pad| pad.number == "1")
+            .unwrap();
+        let mut custom_layers: Vec<i32> = pad_1
+            .pad_stack
+            .unwrap()
+            .copper_layers
+            .into_iter()
+            .map(|layer| layer.layer)
+            .collect();
+        custom_layers.sort_unstable();
+        assert_eq!(
+            custom_layers,
+            vec![
+                BoardLayer::BlFCu as i32,
+                BoardLayer::BlIn1Cu as i32,
+                BoardLayer::BlIn2Cu as i32,
+                BoardLayer::BlBCu as i32,
+            ]
+        );
+    }
+
+    // 2. GetBoardEnabledLayers failure stops before any write with handler_error captured.
+    let (fail_state, _fail_server, fail_handler) = spawn_repair_mock(
+        &board,
+        vec![pack_any(&corrupted, "kiapi.board.types.FootprintInstance")],
+        RepairMockConfig {
+            version: (10, 0, 8),
+            copper_layers: 4,
+            fail_enabled_layers: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let reporter = crate::test_support::RecordingCaptureSink::install(&fail_handler);
+    let (is_error, body) = call_repair(
+        &fail_handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "handler_error", "{body}");
+    let fail_mock = fail_state.lock().unwrap();
+    assert_eq!(fail_mock.update_batches.len(), 0);
+    assert_eq!(fail_mock.begin_commits, 0);
+    assert_eq!(reporter.captured().len(), 1, "{:?}", reporter.captured());
+}
+
+#[tokio::test]
+async fn back_side_repair_begin_commit_unhandled_is_not_unsupported_capability() {
+    let source = include_str!(
+        "../../../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+    );
+    let capture =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/c_0603_loaded_back_90.ipc.bin");
+    let (_dir, board, corrupted) = corrupt_from_capture(source, capture, "back-c0603");
+    let before = pack_any(&corrupted, "kiapi.board.types.FootprintInstance");
+
+    let (state, _server, handler) = spawn_repair_mock(
+        &board,
+        vec![before.clone()],
+        RepairMockConfig {
+            version: (10, 0, 8),
+            copper_layers: 4,
+            begin_commit_unhandled: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+
+    let (is_error, body) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    // write_gate maps rejected BeginCommit (AS_UNHANDLED) to handler_error,
+    // never repair_corrupted_footprints's unsupported_capability.
+    assert_eq!(body["error"]["kind"], "handler_error", "{body}");
+    assert_eq!(
+        body["recovery"]["evidence"]["status"], "AS_UNHANDLED",
+        "{body}"
+    );
+    let mock = state.lock().unwrap();
+    assert_eq!(mock.update_batches.len(), 0);
+    assert_eq!(mock.flip_calls.len(), 0);
+    assert_eq!(mock.items, vec![before]);
+}
+
+#[tokio::test]
+async fn back_side_repair_flip_leaving_front_layer_rolls_back() {
+    let source = include_str!(
+        "../../../../copperpour-core/tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+    );
+    let capture =
+        include_bytes!("../../../../copperpour-core/tests/fixtures/c_0603_loaded_back_90.ipc.bin");
+    let (_dir, board, corrupted) = corrupt_from_capture(source, capture, "back-c0603");
+    let before = pack_any(&corrupted, "kiapi.board.types.FootprintInstance");
+
+    let (state, _server, handler) = spawn_repair_mock(
+        &board,
+        vec![before.clone()],
+        RepairMockConfig {
+            version: (10, 0, 8),
+            copper_layers: 4,
+            flip_returns_front_layer: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (dry_err, dry_out) = call_repair(
+        &handler,
+        1,
+        json!({ "board": board.to_string_lossy(), "dry_run": true }),
+    )
+    .await;
+    assert!(!dry_err, "{dry_out}");
+    let rev = dry_out["plan_revision"].as_str().unwrap();
+
+    let (is_error, body) = call_repair(
+        &handler,
+        2,
+        json!({
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": rev
+        }),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    let message = body["message"].as_str().unwrap_or("");
+    assert!(message.contains("instead of B.Cu"), "{body}");
+    let mock = state.lock().unwrap();
+    assert_eq!(
+        mock.end_commits,
+        vec![kiapi::common::commands::CommitAction::CmaDrop as i32]
+    );
+    assert_eq!(mock.update_batches.len(), 1);
+    assert_eq!(mock.items, vec![before]);
 }
