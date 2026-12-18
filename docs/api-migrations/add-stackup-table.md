@@ -10,8 +10,11 @@ table (`Layer Name`, `Type`, `Material`, `Thickness`, `Color`, `Epsilon R`,
   coordinates in mm, required), and optional `units` (`"mm"` or `"mils"`, default `"mm"`;
   explicit `null` or any other value is refused with `invalid_argument`).
 - **Behavior:** The table is a static snapshot and does not update automatically when the
-  stackup changes later. Bounds are checked so `x`, `y`, `x + width`, `y + height`, and
-  column widths fit in KiCad's signed 32-bit nanometre range.
+  stackup changes later. Column widths are estimated from cell character counts (1.5 mm
+  glyph width plus margins, rounded up to 0.5 mm) with 4 mm row heights, matching KiCad's
+  table values rather than pixel-identical `Autosize()` dimensions. Bounds are checked so
+  `x`, `y`, `x + width`, `y + height`, and column widths fit in KiCad's signed 32-bit
+  nanometre range.
 - **Modes:** On an open board in KiCad 10.0.7+, the table is created live via
   `CreateItems` inside a checked commit (`source: "ipc"`, `saved: false`). If the running
   KiCad does not support PCB table creation (`ISC_INVALID_TYPE`, `AS_UNHANDLED`, or

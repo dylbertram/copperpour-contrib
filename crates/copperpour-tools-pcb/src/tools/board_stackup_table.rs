@@ -748,11 +748,12 @@ fn build_from_source(
             continue;
         }
         let diel_idx = i + 1;
-        let default_type = if diel_idx % 2 == 1 { "core" } else { "prepreg" };
         match dielectrics.get(i).copied() {
             Some(entry) => {
+                // KiCad's BOARD_STACKUP_ITEM(BS_ITEM_TYPE_DIELECTRIC) ctor sets
+                // m_TypeName = "core" for every parsed dielectric that omits (type).
                 let type_name = if entry.type_name.is_empty() {
-                    default_type
+                    "core"
                 } else {
                     entry.type_name.as_str()
                 };
@@ -795,6 +796,7 @@ fn build_from_source(
                 }
             }
             None => {
+                let default_type = if diel_idx % 2 == 1 { "core" } else { "prepreg" };
                 rows.push([
                     format!("Dielectric {diel_idx}"),
                     initial_caps(default_type),
