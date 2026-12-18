@@ -102,6 +102,95 @@ impl KiCadIpcClient {
         }
         Err(missing_footprint(reference).into())
     }
+    /// Flip footprints on `document` across the top/bottom axis using KiCad's
+    /// native `FlipItems` command, returning the flipped `FootprintInstance`
+    /// items in the order of `kiids`.
+    ///
+    /// Runs inside the caller's transaction so callers can stage geometry and
+    /// flip it in one undo step. Envelope `IRS_OK` is never treated as proof:
+    /// every requested KIID must come back exactly once with `ISC_OK` and a
+    /// decodable `FootprintInstance`.
+    pub fn flip_footprints_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        kiids: &[String],
+    ) -> Result<Vec<prost_types::Any>> {
+        if kiids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut index_by_kiid = std::collections::HashMap::with_capacity(kiids.len());
+        for (index, kiid) in kiids.iter().enumerate() {
+            if index_by_kiid.insert(kiid.as_str(), index).is_some() {
+                anyhow::bail!("flip request contains duplicate KIID '{kiid}'");
+            }
+        }
+        let cmd = kiapi::board::commands::FlipItems {
+            header: Some(header_for(document)),
+            items: super::kiids(kiids),
+            direction: kiapi::board::commands::BoardFlipDirection::BfdTopBottom as i32,
+        };
+        let response_any = self.send_command(&cmd, "kiapi.board.commands.FlipItems")?;
+        let response: kiapi::board::commands::FlipItemsResponse =
+            unpack_required(response_any, "FlipItems")?;
+
+        // The 10.0.6 protocol explicitly permits IRS_OK with zero flipped
+        // items (board_commands.proto, FlipItemsResponse.status doc
+        // comment) — envelope success is never, by itself, proof.
+        if response.flipped_items.len() != kiids.len() {
+            anyhow::bail!(
+                "KiCad returned {} flip results for {} requested item{}",
+                response.flipped_items.len(),
+                kiids.len(),
+                if kiids.len() == 1 { "" } else { "s" }
+            );
+        }
+        let mut ordered: Vec<Option<prost_types::Any>> = vec![None; kiids.len()];
+        for result in &response.flipped_items {
+            let status = result
+                .status
+                .as_ref()
+                .context("KiCad returned a flip result without an item status")?;
+            if status.code() != kiapi::common::commands::ItemStatusCode::IscOk {
+                anyhow::bail!(
+                    "KiCad footprint flip failed: {} ({})",
+                    status.error_message,
+                    status.code().as_str_name()
+                );
+            }
+            let item_any = result
+                .item
+                .as_ref()
+                .context("KiCad returned an ISC_OK flip result without an item")?;
+            if !crate::builders::any_is(item_any, "kiapi.board.types.FootprintInstance") {
+                anyhow::bail!(
+                    "KiCad returned a flip result of unexpected type '{}'",
+                    crate::builders::any_type_name(item_any)
+                );
+            }
+            let flipped = kiapi::board::types::FootprintInstance::decode(item_any.value.as_slice())
+                .context("KiCad returned an unreadable flipped footprint")?;
+            let returned_kiid = flipped.id.as_ref().map(|k| k.value.as_str()).unwrap_or("");
+            let Some(&index) = index_by_kiid.get(returned_kiid) else {
+                if kiids.len() == 1 {
+                    anyhow::bail!(
+                        "KiCad flipped item '{returned_kiid}' does not match requested KIID '{}'",
+                        kiids[0]
+                    );
+                }
+                if returned_kiid.is_empty() {
+                    anyhow::bail!("KiCad returned a flipped footprint without a KIID");
+                }
+                anyhow::bail!(
+                    "KiCad flipped unexpected item '{returned_kiid}' that was not requested"
+                );
+            };
+            if ordered[index].replace(item_any.clone()).is_some() {
+                anyhow::bail!("KiCad returned duplicate flip results for KIID '{returned_kiid}'");
+            }
+        }
+        Ok(ordered.into_iter().flatten().collect())
+    }
+
     /// Flip a placed footprint to `target_layer` ("F.Cu" or "B.Cu") using
     /// KiCad 10.0.6's native `FlipItems` command, when the board is open live
     /// in KiCad.
@@ -179,58 +268,7 @@ impl KiCadIpcClient {
         let flip_kiid = kiid.clone();
         let commit_result = self.run_commit("Flip footprint", move |client| {
             let doc = client.get_board_document()?;
-            let header = header_for(doc);
-            let cmd = kiapi::board::commands::FlipItems {
-                header: Some(header),
-                items: vec![kiapi::common::types::Kiid {
-                    value: flip_kiid.clone(),
-                }],
-                direction: kiapi::board::commands::BoardFlipDirection::BfdTopBottom as i32,
-            };
-            let response_any = client.send_command(&cmd, "kiapi.board.commands.FlipItems")?;
-            let response: kiapi::board::commands::FlipItemsResponse =
-                unpack_required(response_any, "FlipItems")?;
-
-            // The 10.0.6 protocol explicitly permits IRS_OK with zero flipped
-            // items (board_commands.proto, FlipItemsResponse.status doc
-            // comment) — envelope success is never, by itself, proof.
-            if response.flipped_items.len() != 1 {
-                anyhow::bail!(
-                    "KiCad returned {} flip results for 1 requested item",
-                    response.flipped_items.len()
-                );
-            }
-            let result = &response.flipped_items[0];
-            let status = result
-                .status
-                .as_ref()
-                .context("KiCad returned a flip result without an item status")?;
-            if status.code() != kiapi::common::commands::ItemStatusCode::IscOk {
-                anyhow::bail!(
-                    "KiCad footprint flip failed: {} ({})",
-                    status.error_message,
-                    status.code().as_str_name()
-                );
-            }
-            let item_any = result
-                .item
-                .as_ref()
-                .context("KiCad returned an ISC_OK flip result without an item")?;
-            if !crate::builders::any_is(item_any, "kiapi.board.types.FootprintInstance") {
-                anyhow::bail!(
-                    "KiCad returned a flip result of unexpected type '{}'",
-                    crate::builders::any_type_name(item_any)
-                );
-            }
-            let flipped =
-                kiapi::board::types::FootprintInstance::decode(item_any.value.as_slice())
-                    .context("KiCad returned an unreadable flipped footprint")?;
-            let returned_kiid = flipped.id.as_ref().map(|k| k.value.as_str()).unwrap_or("");
-            if returned_kiid != flip_kiid {
-                anyhow::bail!(
-                    "KiCad flipped item '{returned_kiid}' does not match requested KIID '{flip_kiid}'"
-                );
-            }
+            client.flip_footprints_in(doc, std::slice::from_ref(&flip_kiid))?;
             Ok(())
         });
 
