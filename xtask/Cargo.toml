@@ -5,4 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 copperpour-core = { path = "../crates/copperpour-core" }
+prost.workspace = true
+prost-types.workspace = true
+tempfile = "3"
+walkdir = "2"

@@ -214,6 +214,27 @@ log. JSONL IO failures never fail a call (`tracing::warn!`, dropped). Source:
   `libprotobuf-dev`, Fedora `protobuf-compiler` and `protobuf-devel`; otherwise the build
   fails with `google/protobuf/any.proto: File not found`.
 
+## Compare the KiCad IPC schema
+
+Run `cargo xtask compare-proto /path/to/kicad` with a local KiCad source checkout.
+To check the baseline, use the commit in `crates/copperpour-ipc/proto-manifest.toml`.
+Once Cargo builds `xtask`, the comparison runs offline. It reads the checkout's
+`api/proto` and Copperpour's vendored `proto/` with `protoc`, including files
+the client does not compile. It writes descriptors to a temporary directory
+and leaves both trees alone.
+
+The task exits 0 for no differences in the declarations below. Exit 1 prints sorted
+removals (`-`, vendored) then additions (`+`, checkout). A changed declaration
+appears in both lists. Exit 2 means the check failed, for example because a
+source tree is missing or `protoc` rejected a file.
+
+The report covers files, packages, imports, messages (including commands and
+responses), map entries, fields (name, number, type, cardinality and oneof
+membership), enum names and values, and `Since:` comment lines attached to
+messages, fields, enums and enum values. It ignores formatting, other comments,
+reserved names and numbers, and other protobuf options. Schema differences alone
+do not establish wire compatibility, client adapter coverage or runtime support.
+
 ## Build Features
 
 `copperpour-core` has a feature for each integration that reaches the network or

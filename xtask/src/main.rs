@@ -13,8 +13,11 @@
 //!
 //! `cargo xtask check-fixtures [--fix]` finds fixtures whose working copy went
 //! stale on an old checkout; see `fixtures`.
+//!
+//! `cargo xtask compare-proto <kicad-checkout>` reports IPC schema drift.
 
 mod api_migrations;
+mod compare_proto;
 mod fixtures;
 mod markdown_links;
 
@@ -30,11 +33,13 @@ fn main() {
         Some("fix-doc-counts") => fix_doc_counts(),
         Some("collect-api-migrations") => api_migrations::collect(args.get(2).map(String::as_str)),
         Some("check-fixtures") => fixtures::check(&args[2..]),
+        Some("compare-proto") => compare_proto::check(&args[2..]),
         other => {
             eprintln!("unknown task: {other:?}");
             eprintln!("usage: cargo xtask fix-doc-counts");
             eprintln!("       cargo xtask collect-api-migrations vMAJOR.MINOR.PATCH");
             eprintln!("       cargo xtask check-fixtures [--fix]");
+            eprintln!("       cargo xtask compare-proto <kicad-checkout>");
             std::process::exit(2);
         }
     }
