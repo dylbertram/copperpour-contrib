@@ -201,13 +201,25 @@ pub(super) fn merge_corrupted_footprint_candidate(
     }
 }
 
+enum RepairTarget {
+    Front {
+        repaired_item: prost_types::Any,
+    },
+    Back {
+        kiid: String,
+        current_item: prost_types::Any,
+        staged_front_item: prost_types::Any,
+    },
+}
+
 pub(super) struct CorruptedFootprintRepair {
     reference: String,
     footprint: String,
     phantom_pads: usize,
     restored_graphics: usize,
     expected_graphics: usize,
-    repaired_item: prost_types::Any,
+    expected_layer: i32,
+    target: RepairTarget,
 }
 
 pub(super) fn repair_plan_revision(
@@ -220,7 +232,23 @@ pub(super) fn repair_plan_revision(
     for repair in repairs {
         hasher.update(repair.reference.as_bytes());
         hasher.update(repair.footprint.as_bytes());
-        hasher.update(&repair.repaired_item.value);
+        hasher.update(repair.expected_layer.to_le_bytes());
+        match &repair.target {
+            RepairTarget::Front { repaired_item } => {
+                hasher.update([0u8]);
+                hasher.update(&repaired_item.value);
+            }
+            RepairTarget::Back {
+                kiid,
+                current_item,
+                staged_front_item,
+            } => {
+                hasher.update([1u8]);
+                hasher.update(kiid.as_bytes());
+                hasher.update(&current_item.value);
+                hasher.update(&staged_front_item.value);
+            }
+        }
     }
     for (reference, source) in source_digests {
         hasher.update(reference.as_bytes());
@@ -306,6 +334,7 @@ pub(super) async fn handle_repair_corrupted_footprints(
             let mut not_carried = Vec::new();
             let mut not_carried_seen = HashSet::new();
             let mut kicad_version: Option<copperpour_ipc::IpcKiCadVersion> = None;
+            let mut board_copper_stack: Option<copperpour_sexp::layers::CopperStack> = None;
 
             for item in items {
                 let footprint = kiapi::board::types::FootprintInstance::decode(
@@ -346,7 +375,7 @@ pub(super) async fn handle_repair_corrupted_footprints(
                         continue;
                     }
                 };
-                let pads = match extract_pad_definitions(&source) {
+                let mut pads = match extract_pad_definitions(&source) {
                     Ok(pads) => pads,
                     Err(error) => {
                         diagnostics.push(json!({
@@ -433,16 +462,30 @@ pub(super) async fn handle_repair_corrupted_footprints(
                     }
                 }
 
-                if summary.layer == "B.Cu"
-                    && pads.iter().any(|pad| pad.metadata != Default::default())
+                let on_back = summary.layer == "B.Cu";
+                let expected_layer = footprint.layer;
+                if on_back
+                    && pads
+                        .iter()
+                        .any(|pad| pad.metadata.custom_stack.is_some())
                 {
-                    diagnostics.push(json!({
-                        "reference": reference,
-                        "code": "unsupported_library_footprint",
-                        "message": "repair cannot rebuild this back-side footprint's library pad metadata losslessly"
-                    }));
-                    continue;
+                    let stack = match board_copper_stack {
+                        Some(stack) => stack,
+                        None => {
+                            let copper =
+                                client.get_enabled_layers_in(document.clone())?.copper_layer_count;
+                            let stack = copperpour_sexp::layers::CopperStack::new(copper)?;
+                            board_copper_stack = Some(stack);
+                            stack
+                        }
+                    };
+                    super::footprint_data::keep_pads_board_copper(&mut pads, stack);
                 }
+                let build_rotation = if on_back {
+                    super::footprint_data::normalize_root_angle(-summary.rotation)
+                } else {
+                    summary.rotation
+                };
                 let mut clean = KiCadIpcClient::build_footprint_item(
                     &summary.footprint,
                     &summary.reference,
@@ -452,8 +495,8 @@ pub(super) async fn handle_repair_corrupted_footprints(
                     &extract_field_placement(&source),
                     summary.position.x,
                     summary.position.y,
-                    summary.rotation,
-                    &summary.layer,
+                    build_rotation,
+                    "F.Cu",
                 )?;
                 let mut clean_fp = kiapi::board::types::FootprintInstance::decode(
                     clean.value.as_slice(),
@@ -467,6 +510,35 @@ pub(super) async fn handle_repair_corrupted_footprints(
                         carry_10_0_7,
                     )?;
                 }
+                let (kiid, staged_front_item) = if on_back {
+                    let kiid = footprint
+                        .id
+                        .as_ref()
+                        .map(|id| id.value.clone())
+                        .filter(|id| !id.is_empty())
+                        .context("back-side footprint has no KIID to flip")?;
+                    let mut staged = clean_fp.clone();
+                    staged.id = footprint.id.clone();
+                    staged.locked = kiapi::common::types::LockedState::LsUnlocked as i32;
+                    if let Some(definition) = staged.definition.as_mut() {
+                        definition.items.retain(|child| {
+                            copperpour_ipc::builders::any_is(child, "kiapi.board.types.Pad")
+                                || copperpour_ipc::builders::any_is(
+                                    child,
+                                    "kiapi.board.types.BoardGraphicShape",
+                                )
+                        });
+                    }
+                    (
+                        Some(kiid),
+                        Some(copperpour_ipc::builders::pack_any(
+                            &staged,
+                            "kiapi.board.types.FootprintInstance",
+                        )),
+                    )
+                } else {
+                    (None, None)
+                };
                 clean = copperpour_ipc::builders::pack_any(
                     &clean_fp,
                     "kiapi.board.types.FootprintInstance",
@@ -479,6 +551,16 @@ pub(super) async fn handle_repair_corrupted_footprints(
                 ) else {
                     continue;
                 };
+                let target = if let (Some(kiid), Some(staged_front_item)) = (kiid, staged_front_item)
+                {
+                    RepairTarget::Back {
+                        kiid,
+                        current_item: item,
+                        staged_front_item,
+                    }
+                } else {
+                    RepairTarget::Front { repaired_item }
+                };
                 source_digests.push((reference.clone(), source.into_bytes()));
                 repairs.push(CorruptedFootprintRepair {
                     reference,
@@ -486,7 +568,8 @@ pub(super) async fn handle_repair_corrupted_footprints(
                     phantom_pads,
                     restored_graphics,
                     expected_graphics,
-                    repaired_item,
+                    expected_layer,
+                    target,
                 });
             }
 
@@ -532,24 +615,24 @@ pub(super) async fn handle_repair_corrupted_footprints(
                 .collect::<Vec<_>>();
 
             if !diagnostics.is_empty() {
-                return Ok(json!({
+                return Ok(Ok(json!({
                     "status": "conflict",
                     "plan_revision": plan_revision,
                     "candidate_count": repairs.len(),
                     "candidates": candidates,
                     "diagnostics": diagnostics,
                     "applied": false
-                }));
+                })));
             }
             if repairs.is_empty() {
-                return Ok(json!({
+                return Ok(Ok(json!({
                     "status": "noop",
                     "plan_revision": plan_revision,
                     "candidate_count": 0,
                     "candidates": [],
                     "diagnostics": [],
                     "applied": false
-                }));
+                })));
             }
             if dry_run {
                 let mut response = json!({
@@ -563,10 +646,10 @@ pub(super) async fn handle_repair_corrupted_footprints(
                 if !not_carried.is_empty() {
                     response["not_carried"] = json!(not_carried);
                 }
-                return Ok(response);
+                return Ok(Ok(response));
             }
             if expected_for_ipc.as_deref() != Some(plan_revision.as_str()) {
-                return Ok(json!({
+                return Ok(Ok(json!({
                     "status": "conflict",
                     "plan_revision": plan_revision,
                     "candidate_count": repairs.len(),
@@ -576,62 +659,215 @@ pub(super) async fn handle_repair_corrupted_footprints(
                         "message": "The live board or footprint library changed; rerun dry run and apply its new plan revision."
                     }],
                     "applied": false
-                }));
+                })));
             }
 
-            let repaired_items = repairs
+            let layer_name = |layer: i32| {
+                kiapi::board::types::BoardLayer::try_from(layer)
+                    .ok()
+                    .and_then(copperpour_ipc::builders::layer_name)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("layer({layer})"))
+            };
+            let has_back = repairs
                 .iter()
-                .map(|repair| repair.repaired_item.clone())
-                .collect::<Vec<_>>();
-            client.run_commit("Repair legacy-corrupted footprint graphics", |client| {
-                client.update_items_in(document.clone(), repaired_items)
-            })?;
+                .any(|repair| matches!(repair.target, RepairTarget::Back { .. }));
+            let reopen_notes =
+                |repairs: &[CorruptedFootprintRepair], items: &[prost_types::Any]| {
+                    repairs
+                        .iter()
+                        .zip(items)
+                        .filter(|(_, item)| {
+                            crate::tools::pcb_footprint_update::sends_open_polygon(item)
+                        })
+                        .map(|(repair, _)| {
+                            crate::tools::pcb_footprint_update::reopen_for_drc_note(
+                                &repair.reference,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+            let mut flip_unsupported = false;
+            let commit_result =
+                client.run_commit("Repair legacy-corrupted footprint graphics", |client| {
+                    if has_back {
+                        let mut staged_front = Vec::new();
+                        let mut back_kiids = Vec::new();
+                        for repair in &repairs {
+                            if let RepairTarget::Back {
+                                kiid,
+                                staged_front_item,
+                                ..
+                            } = &repair.target
+                            {
+                                staged_front.push(staged_front_item.clone());
+                                back_kiids.push(kiid.clone());
+                            }
+                        }
+                        client.update_items_in(document.clone(), staged_front)?;
+                        let flipped_back = match client
+                            .flip_footprints_in(document.clone(), &back_kiids)
+                        {
+                            Ok(flipped) => flipped,
+                            Err(error) => {
+                                flip_unsupported =
+                                    copperpour_ipc::ApiStatusError::from_error(&error)
+                                        .is_some_and(copperpour_ipc::ApiStatusError::is_unsupported);
+                                return Err(error);
+                            }
+                        };
+                        let mut flipped_iter = flipped_back.into_iter();
+                        let mut final_items = Vec::with_capacity(repairs.len());
+                        for repair in &repairs {
+                            match &repair.target {
+                                RepairTarget::Back { current_item, .. } => {
+                                    let flipped = flipped_iter.next().context(
+                                        "KiCad returned fewer flipped footprints than requested",
+                                    )?;
+                                    let flipped_fp =
+                                        kiapi::board::types::FootprintInstance::decode(
+                                            flipped.value.as_slice(),
+                                        )
+                                        .context("KiCad returned an unreadable flipped footprint")?;
+                                    anyhow::ensure!(
+                                        flipped_fp.layer
+                                            == kiapi::board::types::BoardLayer::BlBCu as i32,
+                                        "KiCad FlipItems left '{}' on {} instead of B.Cu",
+                                        repair.reference,
+                                        layer_name(flipped_fp.layer)
+                                    );
+                                    final_items.push(merge_clean_footprint_children(
+                                        current_item,
+                                        &flipped,
+                                    )?);
+                                }
+                                RepairTarget::Front { repaired_item } => {
+                                    final_items.push(repaired_item.clone());
+                                }
+                            }
+                        }
+                        // Compute reopen notes before update_items_in mutates polygons (#949).
+                        let reopen = reopen_notes(&repairs, &final_items);
+                        client.update_items_in(document.clone(), final_items)?;
+                        Ok(reopen)
+                    } else {
+                        let repaired_items = repairs
+                            .iter()
+                            .filter_map(|repair| match &repair.target {
+                                RepairTarget::Front { repaired_item } => {
+                                    Some(repaired_item.clone())
+                                }
+                                RepairTarget::Back { .. } => None,
+                            })
+                            .collect::<Vec<_>>();
+                        // Compute reopen notes before update_items_in mutates polygons (#949).
+                        let reopen = reopen_notes(&repairs, &repaired_items);
+                        client.update_items_in(document.clone(), repaired_items)?;
+                        Ok(reopen)
+                    }
+                });
+            let reopen = match commit_result {
+                Ok(reopen) => reopen,
+                Err(error) => {
+                    if flip_unsupported
+                        && !error
+                            .chain()
+                            .any(|cause| cause.is::<copperpour_ipc::IpcOutcomeUnknown>())
+                    {
+                        let kicad_version =
+                            client.get_kicad_version().ok().map(|v| v.full_version);
+                        return Ok(Err(super::placement::unsupported_flip_result(
+                            "repair_corrupted_footprints on B.Cu",
+                            kicad_version,
+                            format!(
+                                "Repairing back-side footprints over IPC uses KiCad's native \
+                                 footprint flip, which needs KiCad {} or newer. The staged \
+                                 repair commit was rolled back and the board was not modified.",
+                                super::placement::FLIP_ITEMS_MIN_KICAD_VERSION
+                            ),
+                        )));
+                    }
+                    return Err(error);
+                }
+            };
 
-            let updated = client.get_items_in(
+            let uncertain = |reason: String| {
+                Ok(Err(CallToolResult::error_kind(
+                    crate::mcp::error::ToolErrorKind::MutationOutcomeUncertain {
+                        operation: "repair_corrupted_footprints".to_string(),
+                        path: board_for_ipc.display().to_string(),
+                        reason: reason.clone(),
+                    },
+                    format!("{reason}; use Ctrl-Z and inspect the board"),
+                )))
+            };
+            let updated = match client.get_items_in(
                 document,
                 kiapi::common::types::KiCadObjectType::KotPcbFootprint,
-            )?;
+            ) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    return uncertain(format!(
+                        "KiCad committed the repair but post-commit read-back failed: {error:#}"
+                    ));
+                }
+            };
             let expected = repairs
                 .iter()
-                .map(|repair| (repair.reference.as_str(), repair.expected_graphics))
+                .map(|repair| {
+                    (
+                        repair.reference.as_str(),
+                        (repair.expected_graphics, repair.expected_layer),
+                    )
+                })
                 .collect::<HashMap<_, _>>();
             let mut verified = HashSet::new();
             for item in updated {
-                let footprint = kiapi::board::types::FootprintInstance::decode(
+                let footprint = match kiapi::board::types::FootprintInstance::decode(
                     item.value.as_slice(),
-                )
-                .context("KiCad returned an invalid repaired footprint")?;
+                ) {
+                    Ok(footprint) => footprint,
+                    Err(error) => {
+                        return uncertain(format!(
+                            "KiCad committed the repair but returned an invalid repaired footprint: {error}"
+                        ));
+                    }
+                };
                 let reference = footprint_instance_reference(&footprint);
-                let Some(expected_graphics) = expected.get(reference.as_str()) else {
+                let Some((expected_graphics, expected_layer)) = expected.get(reference.as_str())
+                else {
                     continue;
                 };
-                let (phantom_pads, graphic_shapes, _) = issue_244_counts(&footprint)?;
-                if phantom_pads != 0 || graphic_shapes != *expected_graphics {
-                    anyhow::bail!(
-                        "KiCad accepted the repair for {reference} but read-back found {phantom_pads} phantom pads and {graphic_shapes}/{expected_graphics} drawing shapes; use Ctrl-Z and inspect the footprint"
-                    );
+                let (phantom_pads, graphic_shapes, _) = match issue_244_counts(&footprint) {
+                    Ok(counts) => counts,
+                    Err(error) => {
+                        return uncertain(format!(
+                            "KiCad committed the repair for {reference} but read-back could not inspect it: {error:#}"
+                        ));
+                    }
+                };
+                if phantom_pads != 0
+                    || graphic_shapes != *expected_graphics
+                    || footprint.layer != *expected_layer
+                {
+                    return uncertain(format!(
+                        "KiCad accepted the repair for {reference} but read-back found layer {} \
+                         (expected {}), {phantom_pads} phantom pads and \
+                         {graphic_shapes}/{expected_graphics} drawing shapes",
+                        layer_name(footprint.layer),
+                        layer_name(*expected_layer),
+                    ));
                 }
                 verified.insert(reference);
             }
             if verified.len() != repairs.len() {
-                anyhow::bail!(
-                    "KiCad accepted {} repairs but only {} repaired footprints were found on read-back; use Ctrl-Z and inspect the board",
+                return uncertain(format!(
+                    "KiCad accepted {} repairs but only {} repaired footprints were found on read-back",
                     repairs.len(),
                     verified.len()
-                );
+                ));
             }
 
-            // Each footprint the repair sent with a polygon KiCad holds open
-            // until the board is saved and reopened (#949).
-            let reopen = repairs
-                .iter()
-                .filter(|repair| {
-                    crate::tools::pcb_footprint_update::sends_open_polygon(&repair.repaired_item)
-                })
-                .map(|repair| {
-                    crate::tools::pcb_footprint_update::reopen_for_drc_note(&repair.reference)
-                })
-                .collect::<Vec<_>>();
             let mut response = json!({
                 "status": "applied",
                 "plan_revision": plan_revision,
@@ -645,13 +881,14 @@ pub(super) async fn handle_repair_corrupted_footprints(
             if !not_carried.is_empty() {
                 response["not_carried"] = json!(not_carried);
             }
-            Ok(response)
+            Ok(Ok(response))
         },
     )
     .await?;
 
     Ok(match outcome {
-        BoardWrite::Ipc(value) => CallToolResult::json(&value),
+        BoardWrite::Ipc(Ok(value)) => CallToolResult::json(&value),
+        BoardWrite::Ipc(Err(refusal)) => refusal,
         BoardWrite::Refused(result) => result,
         BoardWrite::File(reason) => CallToolResult::error_kind(
             crate::mcp::error::ToolErrorKind::EditorUnavailable {

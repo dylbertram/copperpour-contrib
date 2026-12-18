@@ -73,6 +73,22 @@ pub(super) fn back_side_layer_error(layer: &str) -> Option<CallToolResult> {
     ))
 }
 
+/// Shared `unsupported_capability` refusal for tools that depend on KiCad's
+/// native `FlipItems` command.
+pub(super) fn unsupported_flip_result(
+    capability: &str,
+    kicad_version: Option<String>,
+    message: String,
+) -> CallToolResult {
+    CallToolResult::error_kind(
+        crate::mcp::error::ToolErrorKind::UnsupportedCapability {
+            capability: capability.to_string(),
+            kicad_version,
+        },
+        message,
+    )
+}
+
 /// Flip a footprint `place_component` has just created on F.Cu over to B.Cu
 /// with KiCad's native `FlipItems` — the transform the GUI's F key performs,
 /// 3D models included.
@@ -119,11 +135,9 @@ pub(super) fn flip_new_footprint_to_back(
         }
         IpcFlipOutcome::Unsupported { kicad_version } => {
             let removed = client.delete_footprint(reference).is_ok();
-            Ok(Err(CallToolResult::error_kind(
-                crate::mcp::error::ToolErrorKind::UnsupportedCapability {
-                    capability: "place_component on B.Cu".to_string(),
-                    kicad_version: kicad_version.map(|version| version.full_version),
-                },
+            Ok(Err(unsupported_flip_result(
+                "place_component on B.Cu",
+                kicad_version.map(|version| version.full_version),
                 format!(
                     "Placing on B.Cu over IPC uses KiCad's native footprint flip, which needs \
                      KiCad {FLIP_ITEMS_MIN_KICAD_VERSION} or newer. {}",
