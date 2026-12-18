@@ -374,6 +374,7 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
         tool!(
             "create_footprint",
             "Create a new footprint (.kicad_mod) file at `output` using footprint `name` and a `pads` layout. \
+             With pads, centre `${REFERENCE}` on the fabrication outline unless `fab_reference` is false. \
              With `replace_existing`, an existing output holding non-UTF-8 bytes returns \
              `malformed_file` and is not replaced.",
             json!({
@@ -429,14 +430,19 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
                         "type": "string",
                         "enum": ["outline", "pin1_only", "none"],
                         "default": "outline",
-                        "description": "Generated silkscreen graphics: outline and pin-1 dot, pin-1 dot only, or neither. With body_width and body_height, the dot is placed outside the body and its silk outline; without them, it requires space inside the pad envelope. In both cases, it is omitted (pin1_marked: false) if no position clears the pads. With pin1_mark false, no dot is drawn and pin1_only is refused. In every mode, a footprint with pads gets a fabrication outline with its corner nearest pin 1 cut unless pin1_mark is false. Reference stays on silkscreen in every mode. Back-only copper uses B.SilkS for both the graphics and mirrored Reference."
+                        "description": "Generated silkscreen graphics: outline and pin-1 dot, pin-1 dot only, or neither. With body_width and body_height, the dot is placed outside the body and its silk outline; without them, it requires space inside the pad envelope. In both cases, it is omitted (pin1_marked: false) if no position clears the pads. With pin1_mark false, no dot is drawn and pin1_only is refused. In every mode, a footprint with pads gets a fabrication outline with its corner nearest pin 1 cut unless pin1_mark is false. Reference stays on silkscreen in every mode. Back-only copper uses B.SilkS for both the graphics and mirrored Reference. Through holes count on both sides."
+                    },
+                    "fab_reference": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Centre a ${REFERENCE} user text on the fabrication outline, on the same layer and mirrored on B.Fab. Fixed 1 mm text with a 0.15 mm stroke. No text is added without pads. Set to false to omit this text. The Reference field stays on silkscreen."
                     },
                     "pin1_mark": {
                         "type": "boolean",
                         "default": true,
                         "description": "Mark pin 1 on a footprint with pads: a silkscreen dot (see silkscreen) and a cut corner on the fabrication outline nearest pin 1. false, for parts without polarity such as resistors and capacitors, draws no dot and makes the fabrication outline a plain rectangle, leaves the silkscreen outline as silkscreen sets it, and the result reports pin1_marked: false. false with silkscreen pin1_only is refused before writing."
                     },
-                    "body_width": { "type": "number", "description": "The component body's size along X in mm (optional, with body_height). With a body, the fabrication outline follows the body (B.Fab for back-only copper, F.Fab otherwise), the courtyard goes around the pads and the body, and the silk outline, if enabled, runs 0.11 mm outside the body, broken near pads. Without one, the outlines follow the pad envelope. With pads, the fabrication outline has its corner nearest pin 1 cut unless pin1_mark is false." },
+                    "body_width": { "type": "number", "description": "The component body's size along X in mm (optional, with body_height). With a body, the fabrication outline follows the body (B.Fab for back-only copper, F.Fab otherwise; through holes count on both sides), the courtyard goes around the pads and the body, and the silk outline, if enabled, runs 0.11 mm outside the body, broken near pads. Without one, the outlines follow the pad envelope. With pads, the fabrication outline has its corner nearest pin 1 cut unless pin1_mark is false." },
                     "body_height": { "type": "number", "description": "The component body's size along Y in mm (optional, with body_width), as seen from above; not the 3D height." },
                     "package_type": { "type": "string", "description": "'smd' (0.25mm courtyard), 'through_hole' (0.5mm), 'small' (0.15mm, <0603), or 'bga' (1.0mm). Sets courtyard clearance when courtyard_clearance is not given." },
                     "courtyard_clearance": { "type": "number", "description": "Explicit courtyard clearance in mm (overrides package_type / auto-detection)." },
