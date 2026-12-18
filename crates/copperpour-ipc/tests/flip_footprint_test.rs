@@ -864,3 +864,151 @@ fn a_readback_listing_the_flipped_kiid_twice_is_uncertain() {
         other => panic!("expected Uncertain, got {other:?}"),
     }
 }
+
+/// Multi-item `flip_footprints_in` returns flipped items ordered to match the
+/// requested KIIDs even when KiCad replies in reverse order.
+#[test]
+fn flip_footprints_in_preserves_request_order() {
+    let mock = spawn_mock(move |req| {
+        let msg = req.message.expect("request must pack a command");
+        if msg.type_url.ends_with("kiapi.board.commands.FlipItems") {
+            let flip = kiapi::board::commands::FlipItems::decode(msg.value.as_slice()).unwrap();
+            assert_eq!(
+                flip.direction(),
+                kiapi::board::commands::BoardFlipDirection::BfdTopBottom
+            );
+            let flipped_items = flip
+                .items
+                .into_iter()
+                .rev()
+                .map(|id| {
+                    let mut fp = mk_footprint(&id.value, kiapi::board::types::BoardLayer::BlBCu);
+                    fp.id = Some(id);
+                    kiapi::board::commands::ItemFlipResult {
+                        status: Some(kiapi::common::commands::ItemStatus {
+                            code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                            error_message: String::new(),
+                        }),
+                        item: Some(builders::pack_any(
+                            &fp,
+                            "kiapi.board.types.FootprintInstance",
+                        )),
+                    }
+                })
+                .collect();
+            Some(reply_with(builders::pack_any(
+                &kiapi::board::commands::FlipItemsResponse {
+                    header: None,
+                    status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                    flipped_items,
+                },
+                "kiapi.board.commands.FlipItemsResponse",
+            )))
+        } else {
+            Some(ok_response())
+        }
+    });
+    let client = KiCadIpcClient::new(&mock.url);
+    let doc = doc_for("test.kicad_pcb");
+    let ids = vec!["first-kiid".to_string(), "second-kiid".to_string()];
+
+    let flipped = client.flip_footprints_in(doc, &ids).unwrap();
+    let returned_ids: Vec<String> = flipped
+        .iter()
+        .map(|any| {
+            kiapi::board::types::FootprintInstance::decode(any.value.as_slice())
+                .unwrap()
+                .id
+                .unwrap()
+                .value
+        })
+        .collect();
+    assert_eq!(returned_ids, ids);
+}
+
+#[test]
+fn flip_footprints_in_rejects_duplicate_kiids() {
+    let fp = mk_footprint("U1-kiid", kiapi::board::types::BoardLayer::BlFCu);
+    let (mock, state) = spawn_flip_mock(fp, FlipBehavior::Success);
+    let client = KiCadIpcClient::new(&mock.url);
+    let doc = doc_for("test.kicad_pcb");
+
+    let error = client
+        .flip_footprints_in(doc, &["U1-kiid".to_string(), "U1-kiid".to_string()])
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("duplicate KIID"), "{error:#}");
+    assert!(state.lock().unwrap().flip_calls.is_empty());
+}
+
+#[test]
+fn flip_footprints_in_reports_per_item_failure_and_unhandled() {
+    let fp = mk_footprint("U1-kiid", kiapi::board::types::BoardLayer::BlFCu);
+    let (mock, _) = spawn_flip_mock(fp.clone(), FlipBehavior::ItemFailed);
+    let client = KiCadIpcClient::new(&mock.url);
+    let error = client
+        .flip_footprints_in(doc_for("test.kicad_pcb"), &["U1-kiid".to_string()])
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("item is locked"), "{error:#}");
+
+    let (mock, _) = spawn_flip_mock(fp, FlipBehavior::Unhandled);
+    let client = KiCadIpcClient::new(&mock.url);
+    let error = client
+        .flip_footprints_in(doc_for("test.kicad_pcb"), &["U1-kiid".to_string()])
+        .unwrap_err();
+    let status = copperpour_ipc::ApiStatusError::from_error(&error)
+        .expect("AS_UNHANDLED should preserve ApiStatusError");
+    assert!(status.is_unsupported(), "{status:?}");
+}
+
+#[test]
+fn flip_footprints_in_empty_slice_is_noop() {
+    let fp = mk_footprint("U1-kiid", kiapi::board::types::BoardLayer::BlFCu);
+    let (mock, state) = spawn_flip_mock(fp, FlipBehavior::Success);
+    let client = KiCadIpcClient::new(&mock.url);
+
+    let flipped = client
+        .flip_footprints_in(doc_for("test.kicad_pcb"), &[])
+        .unwrap();
+    assert!(flipped.is_empty());
+    assert!(state.lock().unwrap().flip_calls.is_empty());
+}
+
+#[test]
+fn flip_footprints_in_rejects_duplicate_returned_kiids() {
+    let mock = spawn_mock(move |req| {
+        let msg = req.message.expect("request must pack a command");
+        if msg.type_url.ends_with("kiapi.board.commands.FlipItems") {
+            let fp = mk_footprint("first-kiid", kiapi::board::types::BoardLayer::BlBCu);
+            let result = kiapi::board::commands::ItemFlipResult {
+                status: Some(kiapi::common::commands::ItemStatus {
+                    code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                    error_message: String::new(),
+                }),
+                item: Some(builders::pack_any(
+                    &fp,
+                    "kiapi.board.types.FootprintInstance",
+                )),
+            };
+            Some(reply_with(builders::pack_any(
+                &kiapi::board::commands::FlipItemsResponse {
+                    header: None,
+                    status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                    flipped_items: vec![result.clone(), result],
+                },
+                "kiapi.board.commands.FlipItemsResponse",
+            )))
+        } else {
+            Some(ok_response())
+        }
+    });
+    let client = KiCadIpcClient::new(&mock.url);
+    let ids = vec!["first-kiid".to_string(), "second-kiid".to_string()];
+
+    let error = client
+        .flip_footprints_in(doc_for("test.kicad_pcb"), &ids)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("duplicate flip results"),
+        "{error:#}"
+    );
+}
