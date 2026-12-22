@@ -1,5 +1,6 @@
 pub mod call_tool_policy;
 pub mod reload;
+pub mod startup;
 
 pub use reload::{ReloadControl, ReloadPlan};
 

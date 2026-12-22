@@ -739,8 +739,16 @@ above), which takes effect at the next start, or `call_tool`, which needs no
 refresh. For which process to restart, see
 ["Which Copperpour binary is this client using?"](#which-copperpour-binary-is-this-client-using).
 
-What has been observed, by client and setting. "Not observed" means nobody has
-reported it yet.
+On MCP `2026-07-28`, there is no session tool list to mutate: `tools/list` is
+fixed at startup (starter kit plus `startup_tools`, or every tool with
+`eager_toolsets = true`), `tools.listChanged` is `false`, and `load_toolset`,
+`unload_toolset`, and `get_active_toolsets` are omitted (`auto_load_toolsets`
+and the automatic full list for Claude Desktop apply to `2025-06-18` only).
+Unlisted tools are found with `find_tools` and run with `call_tool` (read-only
+by default). See [MCP `2026-07-28`](TOOL_SYSTEM.md#mcp-2026-07-28).
+
+What has been observed, by client and setting (the Claude Code rows below were
+observed on `2025-06-18`). "Not observed" means nobody has reported it yet.
 
 | Client | Default (`load_toolset`) | `eager_toolsets = true` | Recommended |
 | --- | --- | --- | --- |
@@ -771,6 +779,27 @@ Still to observe, so none of it is claimed above:
 To add a result, open an issue with the client and its version, the Copperpour
 version, the transport, and the `MCP client: …` line the server logs to stderr
 at startup.
+
+### Tool is missing in Claude Code
+
+Claude Code asks for MCP `2026-07-28` by default in its v2 MCP runtime (default
+from v2.1.232, or v2.1.274 in sessions that do not fetch feature flags; see
+<https://code.claude.com/docs/en/mcp#mcp-client-runtimes>). On `2026-07-28`,
+Copperpour exposes a fixed startup list (the starter kit by default) with no
+`load_toolset`, and `call_tool` runs only read-only tools unless enabled, so
+write tools outside the starter kit are not reachable under default settings.
+
+To make missing tools available:
+
+1. **Recommended:** Add the tool or toolset names to `startup_tools` in your
+   active server config (see
+   [Startup tool list](CONFIGURATION.md#startup-tool-list)) and restart the
+   server. Each tool keeps its own approval prompt in Claude Code.
+2. Or set `eager_toolsets = true` (lists every tool) or
+   `call_tool_allow_writes = true` (one approval of `call_tool` then covers
+   every tool) and restart the server.
+3. Or set `MCP_PROTOCOL_NEGOTIATION=legacy` in Claude Code's environment to
+   stay on `2025-06-18` with `load_toolset` as before.
 
 ## Tools don't appear after `load_toolset`
 

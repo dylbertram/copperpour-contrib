@@ -39,12 +39,12 @@ and Windows servers do not.
 
 | Tool | Purpose |
 |------|---------|
-| `list_toolboxes` | List all 28 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
-| `find_tools` | Search registered KiCad tools by name or capability across loaded and unloaded toolsets. Returns ranked tool names, descriptions, owning toolsets, and load state, plus each match's input schema with `include_schema`, without changing the listing. |
-| `load_toolset` | Load a toolset by name to expose its tools in `tools/list`. Returns the list of tools added. |
-| `call_tool` | Call a tool by name, whether or not its toolset is loaded or listed. `tools/list` does not change. For clients that never see tools added after their first listing. Runs only the reviewed read-only tools unless the operator sets `call_tool_allow_writes = true` in the server configuration; anything else is refused with `tool_not_permitted` before it runs. Never runs itself or `reload_server`. |
-| `unload_toolset` | Unload a toolset to prune its tools from `tools/list`. Use when switching tasks to keep context small. |
-| `get_active_toolsets` | Return the currently loaded toolsets and how many tools each provides. |
+| `list_toolboxes` | List all 28 toolsets with category, tool count, and whether each is currently loaded (on MCP `2026-07-28`, reports `listed_count` per toolset and `total_listed` instead of `loaded` and `loaded_count`). The LLM's starting point. |
+| `find_tools` | Search registered KiCad tools by name or capability across loaded and unloaded toolsets. Returns ranked tool names, descriptions, owning toolsets, and load state, plus each match's input schema with `include_schema`, without changing the listing. On MCP `2026-07-28`, matches carry `listed` and `call_tool` instead of `loaded`, with `input_schema` included by default for matches only `call_tool` can run (`include_schema: true` for all, `false` for none). |
+| `load_toolset` | Load a toolset by name to expose its tools in `tools/list`. Returns the list of tools added. MCP `2025-06-18` only (not listed on `2026-07-28`; refused through `call_tool` with `legacy_protocol_only`). |
+| `call_tool` | Call a tool by name, whether or not its toolset is loaded or listed. `tools/list` does not change. For clients that never see tools added after their first listing and MCP `2026-07-28` clients. Runs only the reviewed read-only tools unless the operator sets `call_tool_allow_writes = true` in the server configuration; anything else is refused with `tool_not_permitted` before it runs. Never runs itself or `reload_server`; on `2026-07-28`, also refuses `load_toolset`, `unload_toolset`, and `get_active_toolsets` with `legacy_protocol_only` even with `call_tool_allow_writes = true`. |
+| `unload_toolset` | Unload a toolset to prune its tools from `tools/list`. Use when switching tasks to keep context small. MCP `2025-06-18` only (not listed on `2026-07-28`; refused through `call_tool` with `legacy_protocol_only`). |
+| `get_active_toolsets` | Return the currently loaded toolsets and how many tools each provides. MCP `2025-06-18` only (not listed on `2026-07-28`; refused through `call_tool` with `legacy_protocol_only`). |
 
 ### Observability
 

@@ -68,6 +68,38 @@ call observes, sends no network request and starts no program that stays
 running. The lists are kept by hand: `BoardAccess` and MCP annotations are not
 consulted. A test fails for a registered tool that is on no list.
 
+## MCP `2026-07-28`
+
+The server speaks MCP `2026-07-28` alongside `2025-06-18` on both stdio and
+Streamable HTTP. No setting turns it on: a request carrying the `2026-07-28`
+`_meta` fields is served statelessly (`mcp/handler/modern.rs`), while
+`initialize` starts a `2025-06-18` session as before.
+
+- **Fixed tool list:** `tools/list` is built once at startup
+  (`router/startup.rs`) from the starter kit (`project`, `config`), any names in
+  `startup_tools` (or every tool when `eager_toolsets = true`), and the
+  meta-tools other than `load_toolset`, `unload_toolset`, and
+  `get_active_toolsets`. `tools.listChanged` is `false`, `subscriptions/listen`
+  is not served, and lists carry `ttlMs: 60000` and `cacheScope: "private"`.
+  `auto_load_toolsets` has no effect, and the automatic full list for Claude
+  Desktop (`claude-ai`, `local-agent-mode-`) applies to `2025-06-18` only.
+- **Discovery and dispatch:** Direct `tools/call` accepts only listed tools and
+  returns JSON-RPC error `-32602` (not a tool result) for unlisted ones, saying
+  how to reach them. Unlisted tools are discovered with `find_tools` (each match
+  carries `listed` and `call_tool` instead of `loaded`, with `input_schema`
+  included by default when only `call_tool` can run; `include_schema: true` adds
+  it to every match and `false` to none) and run with `call_tool` (read-only by
+  default unless `call_tool_allow_writes = true`). `list_toolboxes` reports
+  `listed_count` per toolset and `total_listed` instead of `loaded` and
+  `loaded_count`. Through `call_tool`, `load_toolset`, `unload_toolset`, and
+  `get_active_toolsets` are refused as `tool_not_permitted` with `reason`
+  `legacy_protocol_only`, even with `call_tool_allow_writes = true`.
+- **Streamable HTTP:** A `2026-07-28` request must repeat its version, method,
+  and target in `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers
+  matching the body (otherwise HTTP 400 with `-32020`). An unknown version
+  returns HTTP 400 with `-32022` and the supported versions; an unknown method
+  returns HTTP 404 with `-32601`. The `GET` stream is for `2025-06-18` only.
+
 ## Argument Contracts
 
 `mcp/handler.rs` compiles and caches each advertised Draft 2020-12 schema and

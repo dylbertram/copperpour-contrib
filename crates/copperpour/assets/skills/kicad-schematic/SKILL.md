@@ -34,7 +34,10 @@ load_toolset('sch_batch')        # batch operations for 3+ items; free text item
 load_toolset('sch_tables')       # tables, such as a test-point table with cross-references
 ```
 
-Always call `get_active_toolsets()` first to see what is already loaded.
+Always call `get_active_toolsets()` first to see what is already loaded. If your
+tool list has no `load_toolset`, skip loading, call listed tools by name, use
+`find_tools` and `call_tool` for unlisted read-only tools, and ask the user to
+have the operator add any missing write tools to `startup_tools`.
 
 ---
 

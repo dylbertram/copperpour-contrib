@@ -259,12 +259,16 @@ unsafe fn kicad_plugin_init_inner(config_path: *const c_char) -> c_int {
         use copperpour_core::mcp::handler::McpHandler;
 
         let handler =
-            McpHandler::new_with_calls_log(server_config, config_resolution, calls_log_path).await;
+            McpHandler::new_with_calls_log(server_config, config_resolution, calls_log_path)
+                .await
+                .and_then(|mut handler| {
+                    config.apply_to_handler(&mut handler)?;
+                    Ok(handler)
+                });
         if let (Ok(handler), true) = (&handler, ipc_source.rediscovers()) {
             handler.enable_ipc_rediscovery();
         }
         if let Ok(handler) = &handler {
-            config.apply_to_handler(handler);
             ipc_source.start_prerequisite_checks(&config.ipc_address, handler);
         }
         match handler {

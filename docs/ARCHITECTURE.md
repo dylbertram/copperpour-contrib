@@ -140,8 +140,10 @@ crates/copperpour/src/main.rs
 The latter exists for clients that do not refresh after
 `notifications/tools/list_changed`; the configuration contract is documented
 beside the fields in `crates/copperpour/src/config.rs`. At `initialize`, a
-client named in `CLIENTS_THAT_CACHE_TOOL_LIST` gets every toolset loaded too.
-Which clients refresh is recorded in
+client named in `CLIENTS_THAT_CACHE_TOOL_LIST` gets every toolset loaded too
+(`2025-06-18` only). For MCP `2026-07-28` requests, `router/startup.rs` builds
+a fixed startup catalogue from `STARTER_KIT` plus `startup_tools` (or every tool
+with `eager_toolsets`). Which clients refresh is recorded in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#which-clients-see-a-loaded-toolset).
 
 ## Server guidance
@@ -185,7 +187,10 @@ tools/call domain_tool
 auto-loads its owner when configured or returns a structured
 `toolset_not_loaded` error. Stdio delivers list-change notifications through
 `transport/stdio.rs`; HTTP delivers them through the SSE path in
-`transport/http.rs`.
+`transport/http.rs`. MCP `2026-07-28` requests bypass session toolsets and are
+dispatched statelessly by `mcp/handler/modern.rs` against the fixed startup
+catalogue, using `find_tools` and `call_tool` instead of `load_toolset` (see
+[MCP `2026-07-28`](TOOL_SYSTEM.md#mcp-2026-07-28)).
 
 ## Schematic File Mutation
 

@@ -30,7 +30,10 @@ load_toolset('sch_analysis')     # schematic inventory and footprint assignment
 load_toolset('integration')      # local JLCPCB catalogue and alternatives
 ```
 
-Call `get_active_toolsets()` before loading more.
+Call `get_active_toolsets()` before loading more. If your tool list has no
+`load_toolset`, skip loading, call listed tools by name, use `find_tools` and
+`call_tool` for unlisted read-only tools, and ask the user to have the operator
+add any missing write tools to `startup_tools`.
 
 ### References by manufacturing branch
 

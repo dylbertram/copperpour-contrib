@@ -145,6 +145,14 @@ pub struct Config {
     #[serde(default)]
     pub call_tool_allow_writes: bool,
 
+    /// Tools or whole toolsets, by name, that MCP `2026-07-28` clients get in
+    /// their tool list besides the starter kit. That list is fixed while the
+    /// server runs, since those clients have no `load_toolset`. A tool named
+    /// here keeps the approval prompt of its own name. An unknown name stops
+    /// the server at startup. `eager_toolsets` lists everything instead.
+    #[serde(default)]
+    pub startup_tools: Vec<String>,
+
     /// Timeout, in seconds, of long kicad-cli operations (DRC, ERC, exports). A full DRC of a
     /// large board with creepage rules can take more than the default 600 s, all the more on a
     /// loaded machine. A timed-out kicad-cli is killed. Zero is read as one second, since zero
@@ -318,7 +326,11 @@ impl Config {
     /// Apply the settings that live on the handler, not in `ServerConfig`.
     /// Both entry points call this on the handler they built, as they call
     /// `apply_to_process` before building it.
-    pub fn apply_to_handler(&self, handler: &copperpour_core::mcp::handler::McpHandler) {
+    pub fn apply_to_handler(
+        &self,
+        handler: &mut copperpour_core::mcp::handler::McpHandler,
+    ) -> anyhow::Result<()> {
+        handler.set_startup_tools(&self.startup_tools)?;
         if self.call_tool_allow_writes {
             handler.allow_call_tool_writes();
             warn!(
@@ -331,6 +343,7 @@ impl Config {
             let reporter = self.install_process_issue_reporting(handler.selected_config_path());
             handler.set_issue_reporter(reporter);
         }
+        Ok(())
     }
 }
 
@@ -515,6 +528,7 @@ impl Default for Config {
             auto_load_toolsets: false,
             eager_toolsets: false,
             call_tool_allow_writes: false,
+            startup_tools: Vec::new(),
             kicad_cli_timeout_seconds: default_kicad_cli_timeout_seconds(),
             issue_reporting: copperpour_core::issue_reporting::IssueReportingConfig::default(),
         }
@@ -681,7 +695,7 @@ mod tests {
             (Config::load_from(json.path()).unwrap(), true),
         ] {
             assert_eq!(config.call_tool_allow_writes, expected);
-            let handler = copperpour_core::mcp::handler::McpHandler::new(
+            let mut handler = copperpour_core::mcp::handler::McpHandler::new(
                 copperpour_core::tools::ServerConfig {
                     kicad_cli: config.kicad_cli.clone(),
                     kicad_binary: config.kicad_binary.clone(),
@@ -695,7 +709,7 @@ mod tests {
             .await
             .unwrap();
             assert!(!handler.call_tool_writes_allowed());
-            config.apply_to_handler(&handler);
+            config.apply_to_handler(&mut handler).unwrap();
             assert_eq!(handler.call_tool_writes_allowed(), expected);
         }
     }
@@ -711,7 +725,7 @@ mod tests {
             },
             ..Config::default()
         };
-        let handler =
+        let mut handler =
             copperpour_core::mcp::handler::McpHandler::new(copperpour_core::tools::ServerConfig {
                 kicad_cli: config.kicad_cli.clone(),
                 kicad_binary: config.kicad_binary.clone(),
@@ -730,7 +744,7 @@ mod tests {
             "unit tests must not construct a host-disk pending-reports store"
         );
 
-        config.apply_to_handler(&handler);
+        config.apply_to_handler(&mut handler).unwrap();
 
         assert!(
             handler.issue_reporter().store().is_none(),

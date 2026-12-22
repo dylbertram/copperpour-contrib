@@ -1,6 +1,7 @@
 pub use copperpour_tool_api::router::call_tool_policy;
 mod find_tools;
 pub mod meta_tools;
+pub(crate) mod modern;
 pub mod registry;
 
 use crate::tools::ToolDef;

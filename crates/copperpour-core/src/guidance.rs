@@ -126,6 +126,18 @@ pub fn session_instructions(notice: Option<&str>) -> String {
     }
 }
 
+/// [`session_instructions`] for MCP `2026-07-28`, where nothing loads toolsets.
+/// The bundled guidance names `load_toolset`, so say what stands in for it.
+pub fn modern_instructions(notice: Option<&str>) -> String {
+    session_instructions(notice).replacen(
+        "Discover tools with list_toolboxes and load_toolset;",
+        "Discover tools with find_tools and run one that is not in your tool list with \
+         call_tool. Your tool list is fixed: skip load_toolset, unload_toolset and \
+         get_active_toolsets where guidance names them;",
+        1,
+    )
+}
+
 const URI_PREFIX: &str = "copperpour://guidance/";
 
 struct Document {
