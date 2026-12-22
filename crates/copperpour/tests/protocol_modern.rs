@@ -358,6 +358,10 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
 
     let mut null_id = create(meta());
     null_id["id"] = Value::Null;
+    let mut array_id = create(meta());
+    array_id["id"] = json!([7]);
+    let mut string_id = create(json!({ VERSION_KEY: MODERN }));
+    string_id["id"] = json!("a");
     let mut array_arguments = create(meta());
     array_arguments["params"]["arguments"] = json!([]);
     let unknown_version = json!({ VERSION_KEY: "1900-01-01", CAPABILITIES_KEY: {} });
@@ -378,15 +382,24 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
         (client_info(json!({ "version": "1" })), -32602, 400),
         (create(unknown_version), -32022, 400),
         (null_id, -32600, 400),
+        (array_id, -32600, 400),
+        (string_id, -32602, 400),
         (array_arguments, -32602, 200),
     ] {
         let response = server.stdio(&message);
         assert_eq!(response["error"]["code"], code, "{response}");
+        let id = Some(&message["id"]).filter(|id| !id.is_array());
+        assert_eq!(&response["id"], id.unwrap_or(&Value::Null));
         let headers = headers_of(&message);
         let headers = as_refs(&headers);
         let (http_status, over_http) = server.post(&headers, &message);
         assert_eq!(http_status, status, "{over_http}");
-        assert_eq!(over_http, response);
+        assert_eq!(over_http["error"]["code"], code, "{over_http}");
+        assert_eq!(over_http["id"], response["id"]);
+        // Both transports refuse an array id, each in its own words.
+        if !message["id"].is_array() {
+            assert_eq!(over_http, response);
+        }
         if code == -32022 {
             assert_eq!(
                 response["error"]["data"],

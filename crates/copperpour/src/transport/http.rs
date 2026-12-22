@@ -183,9 +183,11 @@ fn check_modern(headers: &HeaderMap, body: &Value) -> (bool, Option<JsonRpcRespo
             })
         })
         .and_then(|()| modern::check_version(params));
-    let refusal = checked
-        .err()
-        .map(|error| JsonRpcResponse::error(id.clone(), error));
+    let refusal = checked.err().map(|error| {
+        // JSON-RPC answers an id that is neither string nor number with null.
+        let valid_id = id.is_string() || id.is_number();
+        JsonRpcResponse::error(if valid_id { id.clone() } else { Value::Null }, error)
+    });
     (true, refusal)
 }
 
