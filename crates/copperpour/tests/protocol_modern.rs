@@ -152,7 +152,7 @@ impl Server {
             Via::Stdio => self.stdio(&message),
             Via::Http => {
                 let headers = modern_headers(&message);
-                let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let headers = as_refs(&headers);
                 self.post(&headers, &message).1
             }
         };
@@ -245,6 +245,10 @@ fn modern_headers(message: &Value) -> Vec<(&'static str, String)> {
     headers
 }
 
+fn as_refs<'a>(headers: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    headers.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
+
 fn names(tools: &[Value]) -> Vec<String> {
     tools
         .iter()
@@ -266,7 +270,16 @@ fn kind(response: &Value) -> String {
 fn modern_requests_need_no_handshake_and_get_complete_results() {
     let mut server = Server::spawn(json!({}));
     for via in [Via::Stdio, Via::Http] {
-        // No server/discover first: the inline request stands alone.
+        // No server/discover first: the inline request stands alone. Its id may
+        // be a string.
+        let mut message = modern("tools/list", json!({}));
+        message["id"] = json!("a");
+        let response = match via {
+            Via::Stdio => server.stdio(&message),
+            Via::Http => server.post(&as_refs(&modern_headers(&message)), &message).1,
+        };
+        assert_eq!(response["id"], "a");
+        assert!(response["result"]["tools"].is_array(), "{response}");
         let list = server.modern(via, "tools/list", json!({}));
         let discover = server.modern(via, "server/discover", json!({}));
         let guide = "copperpour://guidance/copperpour/SKILL.md";
@@ -319,7 +332,7 @@ fn modern_requests_need_no_handshake_and_get_complete_results() {
         }}),
     );
     let headers = modern_headers(&message);
-    let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let headers = as_refs(&headers);
     let (status, head, stream) = server.http_raw("POST", "/mcp", &headers, &message.to_string());
     assert_eq!(status, 200);
     assert!(head.contains("text/event-stream"), "{head}");
@@ -337,6 +350,9 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
             "tools/call",
             json!({ "name": "create_project", "arguments": arguments, "_meta": meta }),
         )
+    };
+    let client_info = |info: Value| {
+        create(json!({ VERSION_KEY: MODERN, CAPABILITIES_KEY: {}, CLIENT_INFO_KEY: info }))
     };
     let headers_of = |message: &Value| modern_headers(message);
 
@@ -358,6 +374,8 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
             -32602,
             400,
         ),
+        (client_info(json!({ "name": "x" })), -32602, 400),
+        (client_info(json!({ "version": "1" })), -32602, 400),
         (create(unknown_version), -32022, 400),
         (null_id, -32600, 400),
         (array_arguments, -32602, 200),
@@ -365,7 +383,7 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
         let response = server.stdio(&message);
         assert_eq!(response["error"]["code"], code, "{response}");
         let headers = headers_of(&message);
-        let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let headers = as_refs(&headers);
         let (http_status, over_http) = server.post(&headers, &message);
         assert_eq!(http_status, status, "{over_http}");
         assert_eq!(over_http, response);
@@ -380,7 +398,7 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
     // Headers that are missing, repeated or disagree with the body.
     let message = create(meta());
     let good = headers_of(&message);
-    let good: Vec<_> = good.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let good = as_refs(&good);
     for name in ["MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"] {
         let without: Vec<_> = good.iter().copied().filter(|(k, _)| *k != name).collect();
         let wrong: Vec<_> = without.iter().copied().chain([(name, "other")]).collect();
@@ -434,6 +452,16 @@ fn legacy_requests_keep_their_protocol_beside_modern_ones() {
     let list = server.legacy("tools/list", json!({}));
     assert!(list.get("ttlMs").is_none() && list.get("_meta").is_none());
     assert!(names(list["tools"].as_array().unwrap()).contains(&"load_toolset".to_string()));
+    // Naming the old version in `_meta` is not a modern request.
+    let list = server.legacy(
+        "tools/list",
+        json!({ "_meta": { VERSION_KEY: "2025-06-18" } }),
+    );
+    assert!(list.get("ttlMs").is_none(), "{list}");
+    // server/discover exists only in the new version, so a bare one is
+    // malformed, not unknown.
+    let bare = server.stdio(&json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}));
+    assert_eq!(bare["error"]["code"], -32602, "{bare}");
 
     // A legacy HTTP client sends its negotiated version and none of the new
     // headers; its errors stay HTTP 200.
@@ -457,7 +485,7 @@ fn legacy_requests_keep_their_protocol_beside_modern_ones() {
         let response = server.stdio(&message);
         assert_eq!(response["error"]["code"], -32601, "{method} {response}");
         let headers = modern_headers(&message);
-        let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let headers = as_refs(&headers);
         assert_eq!(server.post(&headers, &message), (404, response));
     }
     let modern_get = [("MCP-Protocol-Version", MODERN)];
@@ -468,7 +496,7 @@ fn legacy_requests_keep_their_protocol_beside_modern_ones() {
 /// the same tools in the same order, and can call exactly those.
 #[test]
 fn the_modern_catalogue_ignores_legacy_toolsets() {
-    let mut server = Server::spawn(json!({ "auto_load_toolsets": true }));
+    let mut server = Server::spawn(json!({ "auto_load_toolsets": true, "startup_tools": [] }));
     let before = server.modern_tools(Via::Http);
     let before_names = names(&before);
     assert_eq!(server.modern_tools(Via::Stdio), before);
@@ -485,16 +513,23 @@ fn the_modern_catalogue_ignores_legacy_toolsets() {
     let as_claude = server.modern(Via::Stdio, "tools/list", json!({ "_meta": claude }));
     assert_eq!(as_claude["result"]["tools"], json!(before));
     for via in [Via::Stdio, Via::Http] {
-        for (tool, arguments) in [
-            ("load_toolset", json!({ "name": "templates" })),
-            ("unload_toolset", json!({ "name": "project" })),
-            ("get_active_toolsets", json!({})),
-            ("get_template", json!({ "template_id": "usb_c_5v_sink" })),
-            ("add_wire", json!({})),
-            ("no_such_tool", json!({})),
+        let legacy_only = "toolsets of a 2025-06-18 session";
+        for (tool, arguments, hint) in [
+            ("load_toolset", json!({ "name": "templates" }), legacy_only),
+            ("unload_toolset", json!({ "name": "project" }), legacy_only),
+            ("get_active_toolsets", json!({}), legacy_only),
+            (
+                "get_template",
+                json!({ "template_id": "usb_c_5v_sink" }),
+                "Run it with call_tool",
+            ),
+            ("add_wire", json!({}), "add it to startup_tools"),
+            ("no_such_tool", json!({}), "Unknown tool"),
         ] {
             let response = server.modern_call(via, tool, arguments);
             assert_eq!(response["error"]["code"], -32602, "{via:?} {response}");
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(message.contains(hint), "{message}");
         }
     }
     assert_eq!(server.legacy_names(), legacy_before);
@@ -531,6 +566,46 @@ fn the_modern_catalogue_ignores_legacy_toolsets() {
     }
 }
 
+/// The toolsets a modern client has whole in its list, and those it has in
+/// part.
+fn listed_toolsets(server: &mut Server) -> (Vec<String>, Vec<String>) {
+    let boxes = body(&server.modern_call(Via::Stdio, "list_toolboxes", json!({})));
+    let (mut whole, mut part) = (Vec::new(), Vec::new());
+    for toolset in boxes["toolsets"].as_array().unwrap() {
+        let name = toolset["name"].as_str().unwrap().to_string();
+        if toolset["listed_count"] == toolset["tool_count"] {
+            whole.push(name);
+        } else if toolset["listed_count"] != 0 {
+            part.push(name);
+        }
+    }
+    (whole, part)
+}
+
+#[test]
+fn every_tool_is_listed_and_callable_by_default() {
+    let mut server = Server::spawn(json!({}));
+    let (whole, part) = listed_toolsets(&mut server);
+    assert!(whole.len() > 20 && part.is_empty(), "{whole:?} {part:?}");
+    let tools = names(&server.modern_tools(Via::Http));
+    assert_eq!(names(&server.modern_tools(Via::Stdio)), tools);
+    assert!(tools.contains(&"add_wire".to_string()));
+    for via in [Via::Stdio, Via::Http] {
+        // The tool itself answers: its required arguments are missing.
+        let direct = server.modern_call(via, "add_wire", json!({}));
+        assert_eq!(kind(&direct), "invalid_argument", "{direct}");
+        // call_tool stays read-only and says to call the tool directly.
+        let wrapped = json!({ "name": "add_wire", "arguments": {} });
+        let wrapped = server.modern_call(via, "call_tool", wrapped);
+        assert_eq!(kind(&wrapped), "tool_not_permitted", "{wrapped}");
+        assert!(wrapped.to_string().contains("call it directly"));
+    }
+    // A legacy client still starts with the starter kit.
+    let legacy = server.legacy_names();
+    assert!(legacy.contains(&"create_project".to_string()));
+    assert!(!legacy.contains(&"add_wire".to_string()));
+}
+
 #[test]
 fn operators_choose_the_startup_tools() {
     // Named out of order: a tool, a whole toolset.
@@ -550,10 +625,21 @@ fn operators_choose_the_startup_tools() {
     // The setting is for modern clients only.
     assert!(!server.legacy_names().contains(&"route_trace".to_string()));
 
-    let mut eager = Server::spawn(json!({ "eager_toolsets": true }));
-    let boxes = body(&eager.modern_call(Via::Stdio, "list_toolboxes", json!({})));
-    assert_eq!(boxes["total_listed"], boxes["total_tools"]);
-    assert!(names(&eager.modern_tools(Via::Stdio)).contains(&"add_wire".to_string()));
+    let whole = ["project", "config", "templates"].map(String::from);
+    let (mut listed, part) = listed_toolsets(&mut server);
+    listed.sort_by_key(|name| whole.iter().position(|wanted| wanted == name));
+    assert_eq!((listed, part.len()), (whole.to_vec(), 1));
+
+    // An empty list is the starter kit alone. eager_toolsets fills the legacy
+    // list and leaves the modern one as chosen.
+    let mut short = Server::spawn(json!({ "startup_tools": [], "eager_toolsets": true }));
+    let (mut listed, part) = listed_toolsets(&mut short);
+    listed.sort();
+    assert_eq!(
+        (listed, part.len()),
+        (whole[..2].iter().rev().cloned().collect(), 0)
+    );
+    assert!(short.legacy_names().contains(&"add_wire".to_string()));
 
     let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path(), &json!({ "startup_tools": ["add_wires"] }))
@@ -574,8 +660,7 @@ fn operators_choose_the_startup_tools() {
 #[test]
 fn search_and_dispatch_agree_on_every_tool() {
     let every_tool = {
-        let mut eager = Server::spawn(json!({ "eager_toolsets": true }));
-        let tools = eager.modern_tools(Via::Stdio);
+        let tools = Server::spawn(json!({})).modern_tools(Via::Stdio);
         let meta = tools
             .iter()
             .position(|tool| tool["name"] == "create_project");
@@ -612,6 +697,12 @@ fn search_and_dispatch_agree_on_every_tool() {
             assert_eq!(kind(&wrapped), expected, "{tool} {wrapped}");
             if !gateway {
                 assert_eq!(body(&wrapped)["error"]["reason"], "writes_not_enabled");
+                let hint = if listed {
+                    "call it directly"
+                } else {
+                    "add it to startup_tools"
+                };
+                assert!(wrapped.to_string().contains(hint), "{wrapped}");
             }
             assert_eq!(
                 gateway || writes,

@@ -136,15 +136,15 @@ crates/copperpour/src/main.rs
 ```
 
 `McpHandler::new` in `mcp/handler.rs` uses the `STARTER_KIT` declared by
-`router/registry.rs` unless `eager_toolsets` requests a complete initial list.
-The latter exists for clients that do not refresh after
+`router/registry.rs` unless `eager_toolsets` requests a complete initial list
+(`2025-06-18` only). The latter exists for clients that do not refresh after
 `notifications/tools/list_changed`; the configuration contract is documented
 beside the fields in `crates/copperpour/src/config.rs`. At `initialize`, a
 client named in `CLIENTS_THAT_CACHE_TOOL_LIST` gets every toolset loaded too
 (`2025-06-18` only). For MCP `2026-07-28` requests, `router/startup.rs` builds
-a fixed startup catalogue from `STARTER_KIT` plus `startup_tools` (or every tool
-with `eager_toolsets`). Which clients refresh is recorded in
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md#which-clients-see-a-loaded-toolset).
+a fixed startup catalogue with every tool by default, or `STARTER_KIT` plus
+`startup_tools` when `startup_tools` is set. Which clients refresh is recorded
+in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#which-clients-see-a-loaded-toolset).
 
 ## Server guidance
 

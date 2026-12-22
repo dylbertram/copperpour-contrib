@@ -15,21 +15,23 @@ pub struct StartupCatalogue<F: ContextFlavor = Standalone> {
 }
 
 impl<F: ContextFlavor> StartupCatalogue<F> {
-    /// The starter kit plus every tool or toolset in `names`, or all tools
-    /// when `eager`. A name that matches neither is an error, so a typo does
-    /// not silently leave a tool out.
+    /// The starter kit plus every tool or toolset in `names`. A name that
+    /// matches neither is an error, so a typo does not silently leave a tool
+    /// out. `None` is the default, every tool; only this function decides it.
     pub(super) fn build(
         catalogue: &dyn ToolCatalogue<F>,
-        eager: bool,
-        names: &[String],
+        names: Option<&[String]>,
     ) -> anyhow::Result<Self> {
+        let every_tool = names.is_none();
+        let names = names.unwrap_or_default();
         let named = |name: &str| names.iter().any(|wanted| wanted == name);
         let mut known = Vec::new();
         let mut tools = Vec::new();
         for toolset in catalogue.all_toolsets() {
             known.push(toolset.name);
-            let whole =
-                eager || named(toolset.name) || catalogue.starter_kit().contains(&toolset.name);
+            let whole = every_tool
+                || named(toolset.name)
+                || catalogue.starter_kit().contains(&toolset.name);
             for def in catalogue.tools_for(toolset.name).unwrap_or_default() {
                 known.push(def.name);
                 if whole || named(def.name) {
@@ -74,9 +76,8 @@ impl<F: ContextFlavor> ToolAccess<F> {
 impl<F: ContextFlavor> ToolRouter<F> {
     pub fn startup_catalogue(
         &self,
-        eager: bool,
-        names: &[String],
+        names: Option<&[String]>,
     ) -> anyhow::Result<StartupCatalogue<F>> {
-        StartupCatalogue::build(self.catalogue.as_ref(), eager, names)
+        StartupCatalogue::build(self.catalogue.as_ref(), names)
     }
 }

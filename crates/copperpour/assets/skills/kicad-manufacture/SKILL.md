@@ -31,9 +31,9 @@ load_toolset('integration')      # local JLCPCB catalogue and alternatives
 ```
 
 Call `get_active_toolsets()` before loading more. If your tool list has no
-`load_toolset`, skip loading, call listed tools by name, use `find_tools` and
-`call_tool` for unlisted read-only tools, and ask the user to have the operator
-add any missing write tools to `startup_tools`.
+`load_toolset`, skip loading and call tools by name; only if a tool is missing,
+use `find_tools` and `call_tool`, and ask the user to have the operator add any
+unavailable write tool to `startup_tools`.
 
 ### References by manufacturing branch
 

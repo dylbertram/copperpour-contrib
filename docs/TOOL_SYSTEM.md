@@ -76,25 +76,27 @@ Streamable HTTP. No setting turns it on: a request carrying the `2026-07-28`
 `initialize` starts a `2025-06-18` session as before.
 
 - **Fixed tool list:** `tools/list` is built once at startup
-  (`router/startup.rs`) from the starter kit (`project`, `config`), any names in
-  `startup_tools` (or every tool when `eager_toolsets = true`), and the
-  meta-tools other than `load_toolset`, `unload_toolset`, and
-  `get_active_toolsets`. `tools.listChanged` is `false`, `subscriptions/listen`
-  is not served, and `server/discover`, the lists, and `resources/read` carry
-  `ttlMs: 60000` and `cacheScope: "private"`. `auto_load_toolsets` has no
-  effect, and the automatic full list for Claude Desktop (`claude-ai`,
-  `local-agent-mode-`) applies to `2025-06-18` only.
+  (`router/startup.rs`). With `startup_tools` unset, it contains the full
+  catalogue plus the meta-tools other than `load_toolset`, `unload_toolset`, and
+  `get_active_toolsets`. Setting `startup_tools` narrows the list to the
+  starter kit (`project`, `config`) plus the named tools or toolsets
+  (`startup_tools = []` for the starter kit alone). `tools.listChanged` is
+  `false`, `subscriptions/listen` is not served, and `server/discover`, the
+  lists, and `resources/read` carry `ttlMs: 60000` and `cacheScope: "private"`.
+  `auto_load_toolsets`, `eager_toolsets`, and the automatic full list for Claude
+  Desktop (`claude-ai`, `local-agent-mode-`) apply to `2025-06-18` only.
 - **Discovery and dispatch:** Direct `tools/call` accepts only listed tools and
   returns JSON-RPC error `-32602` (not a tool result) for unlisted ones, saying
-  how to reach them. Unlisted tools are discovered with `find_tools` (each match
-  carries `listed` and `call_tool` instead of `loaded`, with `input_schema`
-  included by default when only `call_tool` can run; `include_schema: true` adds
-  it to every match and `false` to none) and run with `call_tool` (read-only by
-  default unless `call_tool_allow_writes = true`). `list_toolboxes` reports
-  `listed_count` per toolset and `total_listed` instead of `loaded` and
-  `loaded_count`. Through `call_tool`, `load_toolset`, `unload_toolset`, and
-  `get_active_toolsets` are refused as `tool_not_permitted` with `reason`
-  `legacy_protocol_only`, even with `call_tool_allow_writes = true`.
+  how to reach them. When `startup_tools` shortens the list, unlisted tools are
+  discovered with `find_tools` (each match carries `listed` and `call_tool`
+  instead of `loaded`, with `input_schema` included by default when only
+  `call_tool` can run; `include_schema: true` adds it to every match and `false`
+  to none) and run with `call_tool` (read-only by default unless
+  `call_tool_allow_writes = true`). `list_toolboxes` reports `listed_count` per
+  toolset and `total_listed` instead of `loaded` and `loaded_count`. Through
+  `call_tool`, `load_toolset`, `unload_toolset`, and `get_active_toolsets` are
+  refused as `tool_not_permitted` with `reason` `legacy_protocol_only`, even
+  with `call_tool_allow_writes = true`.
 - **Streamable HTTP:** A `2026-07-28` request must repeat its version, method,
   and target in `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers
   matching the body (otherwise HTTP 400 with `-32020`). An unknown version

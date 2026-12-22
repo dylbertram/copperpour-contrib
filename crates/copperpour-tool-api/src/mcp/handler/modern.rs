@@ -60,7 +60,7 @@ fn invalid_params(message: impl Into<String>) -> JsonRpcError {
 
 /// Check the id and the `_meta` fields every request must carry.
 pub fn check_envelope(id: &Value, params: Option<&Value>) -> Result<(), JsonRpcError> {
-    if !(id.is_string() || id.is_i64() || id.is_u64()) {
+    if !(id.is_string() || id.is_i64()) {
         return Err(JsonRpcError {
             code: INVALID_REQUEST,
             message: "Invalid request: id must be a string or integer".to_string(),

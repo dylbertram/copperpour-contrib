@@ -128,11 +128,11 @@ uncertain outcome, or behaves unexpectedly in the client or KiCad.
 
 ### Tools Missing from the Client
 
-1. If `load_toolset` is not in your tool list, skip the loading steps: call
-   listed tools directly by name, and use `find_tools` with `call_tool` for
-   unlisted read-only tools. If a needed write tool is not available, tell the
-   user that the operator can add it (or its toolset) to `startup_tools` in the
-   server configuration and restart the server.
+1. If `load_toolset` is not in your tool list, skip the loading steps and call
+   tools directly by name. Only if a tool is not in your list, use `find_tools`
+   and `call_tool`; if a write tool cannot be run, tell the user that the
+   operator can add it (or its toolset) to `startup_tools` in the server
+   configuration and restart the server.
 2. Otherwise, if the client supports dynamic tool discovery, call
    `list_toolboxes` and `load_toolset` for the needed toolset.
 3. If the loaded tools stay unknown to the client, find the tool's name with

@@ -386,9 +386,7 @@ impl<F: ContextFlavor> McpHandler<F> {
             })
             .collect();
 
-        let startup = ctx
-            .tool_router()
-            .startup_catalogue(ctx.config.eager_toolsets, &[])?;
+        let startup = ctx.tool_router().startup_catalogue(None)?;
 
         Ok(McpHandler {
             startup: Arc::new(startup),
@@ -446,15 +444,11 @@ impl<F: ContextFlavor> McpHandler<F> {
         self.call_tool_allow_writes.load(Ordering::Relaxed)
     }
 
-    /// Add tools or whole toolsets to the starter kit that `2026-07-28`
-    /// requests list and call directly. Takes `&mut self` because the list
+    /// Limit the tools `2026-07-28` requests list and call directly to the
+    /// starter kit plus these tools or whole toolsets. Takes `&mut self` because the list
     /// must be settled before the handler is shared with a transport.
     pub fn set_startup_tools(&mut self, names: &[String]) -> anyhow::Result<()> {
-        self.startup = Arc::new(
-            self.ctx
-                .tool_router()
-                .startup_catalogue(self.ctx.config.eager_toolsets, names)?,
-        );
+        self.startup = Arc::new(self.ctx.tool_router().startup_catalogue(Some(names))?);
         Ok(())
     }
 

@@ -122,9 +122,10 @@ pub struct Config {
     #[serde(default)]
     pub auto_load_toolsets: bool,
 
-    /// Pre-load every toolset at startup so the very first `tools/list` is
-    /// complete. Off by default: a full listing costs roughly 25K tokens
-    /// against the ~2K baseline, which is the whole reason the router exists.
+    /// Pre-load every toolset at startup so the very first `tools/list` of an
+    /// MCP `2025-06-18` client is complete. Off by default: a full listing is
+    /// about 506 KB, roughly 127K tokens, which is the whole reason the router
+    /// exists. `startup_tools` is the setting for MCP `2026-07-28` clients.
     ///
     /// Turn it on for an MCP client that caches the initial tool list and does
     /// not act on `notifications/tools/list_changed`. For those clients a tool
@@ -145,13 +146,13 @@ pub struct Config {
     #[serde(default)]
     pub call_tool_allow_writes: bool,
 
-    /// Tools or whole toolsets, by name, that MCP `2026-07-28` clients get in
-    /// their tool list besides the starter kit. That list is fixed while the
-    /// server runs, since those clients have no `load_toolset`. A tool named
-    /// here keeps the approval prompt of its own name. An unknown name stops
-    /// the server at startup. `eager_toolsets` lists everything instead.
+    /// The tool list of MCP `2026-07-28` clients, which is fixed while the
+    /// server runs, since they have no `load_toolset`. Unset lists every tool.
+    /// Otherwise it is the starter kit plus the tools or whole toolsets named
+    /// here, so an empty list is the starter kit alone. An unknown name stops
+    /// the server at startup. `eager_toolsets` does not affect these clients.
     #[serde(default)]
-    pub startup_tools: Vec<String>,
+    pub startup_tools: Option<Vec<String>>,
 
     /// Timeout, in seconds, of long kicad-cli operations (DRC, ERC, exports). A full DRC of a
     /// large board with creepage rules can take more than the default 600 s, all the more on a
@@ -330,7 +331,9 @@ impl Config {
         &self,
         handler: &mut copperpour_core::mcp::handler::McpHandler,
     ) -> anyhow::Result<()> {
-        handler.set_startup_tools(&self.startup_tools)?;
+        if let Some(names) = &self.startup_tools {
+            handler.set_startup_tools(names)?;
+        }
         if self.call_tool_allow_writes {
             handler.allow_call_tool_writes();
             warn!(
@@ -528,7 +531,7 @@ impl Default for Config {
             auto_load_toolsets: false,
             eager_toolsets: false,
             call_tool_allow_writes: false,
-            startup_tools: Vec::new(),
+            startup_tools: None,
             kicad_cli_timeout_seconds: default_kicad_cli_timeout_seconds(),
             issue_reporting: copperpour_core::issue_reporting::IssueReportingConfig::default(),
         }

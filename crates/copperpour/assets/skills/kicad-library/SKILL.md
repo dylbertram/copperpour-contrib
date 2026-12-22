@@ -32,9 +32,9 @@ load_toolset('pcb_components') # update_footprints_from_library for placed insta
 ```
 
 Always call `get_active_toolsets()` first to see what is already loaded. If your
-tool list has no `load_toolset`, skip loading, call listed tools by name, use
-`find_tools` and `call_tool` for unlisted read-only tools, and ask the user to
-have the operator add any missing write tools to `startup_tools`.
+tool list has no `load_toolset`, skip loading and call tools by name; only if a
+tool is missing, use `find_tools` and `call_tool`, and ask the user to have the
+operator add any unavailable write tool to `startup_tools`.
 
 ---
 
