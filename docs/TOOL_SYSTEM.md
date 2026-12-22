@@ -80,9 +80,10 @@ Streamable HTTP. No setting turns it on: a request carrying the `2026-07-28`
   `startup_tools` (or every tool when `eager_toolsets = true`), and the
   meta-tools other than `load_toolset`, `unload_toolset`, and
   `get_active_toolsets`. `tools.listChanged` is `false`, `subscriptions/listen`
-  is not served, and lists carry `ttlMs: 60000` and `cacheScope: "private"`.
-  `auto_load_toolsets` has no effect, and the automatic full list for Claude
-  Desktop (`claude-ai`, `local-agent-mode-`) applies to `2025-06-18` only.
+  is not served, and `server/discover`, the lists, and `resources/read` carry
+  `ttlMs: 60000` and `cacheScope: "private"`. `auto_load_toolsets` has no
+  effect, and the automatic full list for Claude Desktop (`claude-ai`,
+  `local-agent-mode-`) applies to `2025-06-18` only.
 - **Discovery and dispatch:** Direct `tools/call` accepts only listed tools and
   returns JSON-RPC error `-32602` (not a tool result) for unlisted ones, saying
   how to reach them. Unlisted tools are discovered with `find_tools` (each match

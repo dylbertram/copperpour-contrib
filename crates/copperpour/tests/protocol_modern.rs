@@ -7,13 +7,15 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const MODERN: &str = "2026-07-28";
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Via {
@@ -24,7 +26,7 @@ enum Via {
 struct Server {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: Receiver<String>,
     addr: String,
     dir: tempfile::TempDir,
 }
@@ -64,28 +66,39 @@ impl Server {
         config["transport"] = json!("both");
         config["http_address"] = json!(addr);
         let dir = tempfile::tempdir().unwrap();
-        let mut child = command(dir.path(), &config)
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let stderr = std::fs::File::create(dir.path().join("stderr")).unwrap();
+        let mut child = command(dir.path(), &config).stderr(stderr).spawn().unwrap();
+        let (lines, stdout) = channel();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            for line in reader.lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut server = Server {
             stdin: child.stdin.take().unwrap(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
+            stdout,
             child,
             addr,
             dir,
         };
+        // Only this server's own log proves the port is its own: a parallel
+        // test can hold it, and would answer a health check.
+        let ready = format!("listening on http://{}/mcp", server.addr);
         let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if server.http_raw("GET", "/health", &[], "").0 == 200 {
+        while Instant::now() < deadline && server.child.try_wait().unwrap().is_none() {
+            if server.stderr().contains(&ready) {
                 return Some(server);
-            }
-            if server.child.try_wait().unwrap().is_some() {
-                return None;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         None
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("stderr")).unwrap()
     }
 
     /// Send one line and return the next line, whatever it is.
@@ -96,8 +109,7 @@ impl Server {
     }
 
     fn stdio_line(&mut self) -> Value {
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
+        let line = self.stdout.recv_timeout(ANSWER_TIMEOUT).unwrap();
         serde_json::from_str(&line).expect("one JSON message per line")
     }
 
@@ -108,12 +120,8 @@ impl Server {
         headers: &[(&str, &str)],
         body: &str,
     ) -> (u16, String, String) {
-        let Ok(mut stream) = TcpStream::connect(&self.addr) else {
-            return (0, String::new(), String::new());
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let mut stream = TcpStream::connect(&self.addr).unwrap();
+        stream.set_read_timeout(Some(ANSWER_TIMEOUT)).unwrap();
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -198,6 +206,9 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!("server {}: {}", self.addr, self.stderr());
+        }
     }
 }
 
@@ -294,6 +305,10 @@ fn modern_requests_need_no_handshake_and_get_complete_results() {
 
         let missing = server.modern(via, "resources/read", json!({ "uri": "copperpour://x" }));
         assert_eq!(missing["error"]["code"], -32602, "{missing}");
+        for list in ["tools/list", "resources/list", "resources/templates/list"] {
+            let page = server.modern(via, list, json!({ "cursor": "2" }));
+            assert_eq!(page["error"]["code"], -32602, "{list} {page}");
+        }
     }
 
     // A progress token gets the call its own SSE stream, ending in the response.
@@ -595,6 +610,9 @@ fn search_and_dispatch_agree_on_every_tool() {
                 "tool_not_permitted"
             };
             assert_eq!(kind(&wrapped), expected, "{tool} {wrapped}");
+            if !gateway {
+                assert_eq!(body(&wrapped)["error"]["reason"], "writes_not_enabled");
+            }
             assert_eq!(
                 gateway || writes,
                 gateway,
