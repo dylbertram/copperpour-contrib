@@ -395,6 +395,19 @@ fn malformed_modern_requests_are_refused_before_dispatch() {
         }
     }
 
+    // Only Mcp-Name may be encoded.
+    for (name, encoded) in [
+        ("MCP-Protocol-Version", "=?base64?MjAyNi0wNy0yOA==?="),
+        ("Mcp-Method", "=?base64?dG9vbHMvY2FsbA==?="),
+    ] {
+        let message = create(meta());
+        let mut headers = modern_headers(&message);
+        headers.retain(|(header, _)| *header != name);
+        headers.push((name, encoded.to_string()));
+        let (status, response) = server.post(&as_refs(&headers), &message);
+        assert_eq!((status, &response["error"]["code"]), (400, &json!(-32020)));
+    }
+
     // Headers that are missing, repeated or disagree with the body.
     let message = create(meta());
     let good = headers_of(&message);
@@ -457,6 +470,7 @@ fn legacy_requests_keep_their_protocol_beside_modern_ones() {
         "tools/list",
         json!({ "_meta": { VERSION_KEY: "2025-06-18" } }),
     );
+    assert!(list["tools"].is_array(), "{list}");
     assert!(list.get("ttlMs").is_none(), "{list}");
     // server/discover exists only in the new version, so a bare one is
     // malformed, not unknown.
@@ -534,6 +548,16 @@ fn the_modern_catalogue_ignores_legacy_toolsets() {
     }
     assert_eq!(server.legacy_names(), legacy_before);
 
+    // A legacy HTTP client loads a toolset: the modern stdio client gets its
+    // response and then nothing until its next one.
+    let load = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "load_toolset", "arguments": {"name": "sch_bus"}}});
+    let (_, loaded) = server.post(&[], &load);
+    assert_eq!(loaded["result"]["isError"], false, "{loaded}");
+    for _ in 0..2 {
+        assert_eq!(server.modern_tools(Via::Stdio), before);
+    }
+
     // Legacy: load, auto-load, unload, then expand by client name. Each one
     // really changes the legacy list.
     server.legacy_call_changing_the_list("load_toolset", json!({ "name": "sch_wiring" }));
@@ -599,6 +623,13 @@ fn every_tool_is_listed_and_callable_by_default() {
         let wrapped = server.modern_call(via, "call_tool", wrapped);
         assert_eq!(kind(&wrapped), "tool_not_permitted", "{wrapped}");
         assert!(wrapped.to_string().contains("call it directly"));
+        // So does it for a meta-tool it may not run.
+        let wrapped = json!({ "name": "report_issue", "arguments": {} });
+        let wrapped = server.modern_call(via, "call_tool", wrapped);
+        assert!(
+            wrapped.to_string().contains("call it directly"),
+            "{wrapped}"
+        );
     }
     // A legacy client still starts with the starter kit.
     let legacy = server.legacy_names();
@@ -713,6 +744,10 @@ fn search_and_dispatch_agree_on_every_tool() {
             let schema = found["input_schema"].is_object();
             assert_eq!(schema, gateway && !listed, "{found}");
         }
+
+        let query = json!({ "query": "get_template", "limit": 1, "include_schema": false });
+        let found = body(&server.modern_call(Via::Http, "find_tools", query));
+        assert!(found["matches"][0].get("input_schema").is_none(), "{found}");
 
         for (tool, listed, gateway) in [
             ("add_wire", true, writes),

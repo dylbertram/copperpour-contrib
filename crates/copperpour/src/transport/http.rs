@@ -40,7 +40,7 @@ use axum::{
 use copperpour_core::mcp::handler::McpHandler;
 use copperpour_core::mcp::modern;
 use copperpour_core::mcp::protocol::{
-    INVALID_REQUEST, JsonRpcError, JsonRpcResponse, METHOD_NOT_FOUND, tools_call_progress_token,
+    JsonRpcError, JsonRpcResponse, METHOD_NOT_FOUND, tools_call_progress_token,
 };
 use serde_json::Value;
 use std::convert::Infallible;
@@ -135,20 +135,18 @@ fn decode_header_value(value: &str) -> Option<String> {
 
 /// Compare the headers of a `2026-07-28` request with its body.
 fn check_headers(headers: &HeaderMap, method: &str, params: Option<&Value>) -> Result<(), String> {
-    let expect = |name: &str, body: &str| {
-        let header = single_header(headers, name).and_then(decode_header_value);
-        if header.as_deref() == Some(body) {
+    let expect = |name: &str, header: Option<&str>, body: &str| {
+        if header == Some(body) {
             return Ok(());
         }
         Err(format!(
             "Header mismatch: the {name} header must be present once and match '{body}' in the body"
         ))
     };
-    expect(
-        "MCP-Protocol-Version",
-        modern::claimed_version(params).unwrap_or_default(),
-    )?;
-    expect("Mcp-Method", method)?;
+    let version = modern::claimed_version(params).unwrap_or_default();
+    let version_header = single_header(headers, VERSION_HEADER);
+    expect("MCP-Protocol-Version", version_header, version)?;
+    expect("Mcp-Method", single_header(headers, "Mcp-Method"), method)?;
     let target = match method {
         "tools/call" => "name",
         "resources/read" => "uri",
@@ -156,7 +154,11 @@ fn check_headers(headers: &HeaderMap, method: &str, params: Option<&Value>) -> R
     };
     // A request without its target is refused later as invalid parameters.
     match params.and_then(|params| params[target].as_str()) {
-        Some(target) => expect("Mcp-Name", target),
+        Some(target) => {
+            // The only one of the three that may be encoded.
+            let name = single_header(headers, "Mcp-Name").and_then(decode_header_value);
+            expect("Mcp-Name", name.as_deref(), target)
+        }
         None => Ok(()),
     }
 }
@@ -181,10 +183,9 @@ fn check_modern(headers: &HeaderMap, body: &Value) -> (bool, Option<JsonRpcRespo
             })
         })
         .and_then(|()| modern::check_version(params));
-    let refusal = checked.err().map(|error| {
-        let echoes = id.is_string() || id.is_number();
-        JsonRpcResponse::error(if echoes { id.clone() } else { Value::Null }, error)
-    });
+    let refusal = checked
+        .err()
+        .map(|error| JsonRpcResponse::error(id.clone(), error));
     (true, refusal)
 }
 
@@ -212,7 +213,6 @@ async fn handle_post(
         Some(resp) => {
             let status = match resp.error.as_ref().map(|error| error.code) {
                 Some(METHOD_NOT_FOUND) if is_modern => StatusCode::NOT_FOUND,
-                Some(INVALID_REQUEST) if is_modern => StatusCode::BAD_REQUEST,
                 _ => StatusCode::OK,
             };
             (status, Json(resp)).into_response()

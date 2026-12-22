@@ -1,5 +1,5 @@
 use anyhow::Result;
-use copperpour_core::mcp::{handler::McpHandler, protocol::*};
+use copperpour_core::mcp::{handler::McpHandler, modern, protocol::*};
 use serde_json::Value;
 use std::future::Future;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -61,8 +61,11 @@ pub async fn run_stdio(handler: McpHandler) -> Result<StdioExit> {
 
         debug!("STDIO recv: {}", trimmed);
 
+        let mut is_modern = false;
         let response = match serde_json::from_str::<Value>(trimmed) {
             Ok(msg) => {
+                let method = msg["method"].as_str().unwrap_or_default();
+                is_modern = modern::is_modern(method, msg.get("params"));
                 call_writing_progress(handler.handle_message(msg), &mut immediate_rx, &mut stdout)
                     .await?
             }
@@ -87,7 +90,12 @@ pub async fn run_stdio(handler: McpHandler) -> Result<StdioExit> {
 
         // Flush any notifications the handler queued while processing this
         // message, after the response so the client sees the response first.
+        // One queued by a legacy HTTP client is not for a 2026-07-28 client,
+        // which was told `listChanged: false`.
         while let Ok(notif) = notif_rx.try_recv() {
+            if is_modern {
+                continue;
+            }
             debug!("STDIO send notification: {}", notif);
             write_line(&mut stdout, notif).await?;
         }

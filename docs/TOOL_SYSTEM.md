@@ -1,6 +1,7 @@
 # Tool System
 
-Copperpour exposes always-visible meta-tools plus domain toolsets loaded on demand.
+Copperpour exposes always-visible meta-tools plus domain toolsets (loaded on demand on
+MCP `2025-06-18`, or fixed at startup on MCP `2026-07-28`).
 The shared protocol, dispatcher, router, and tool definitions live in
 `crates/copperpour-tool-api/src/{mcp,router,tools}`. The public Rust entry points,
 full registry, and meta-tools remain in `crates/copperpour-core`. Domain handlers
@@ -30,7 +31,8 @@ accepts either one name or an array; a successful change causes
 
 ## Dispatch
 
-`McpHandler` in `mcp/handler.rs` dispatches in this order:
+For MCP `2025-06-18` sessions, `McpHandler` in `mcp/handler.rs` dispatches in this
+order (for `2026-07-28`, see [MCP `2026-07-28`](#mcp-2026-07-28)):
 
 1. Handle a meta-tool.
 2. Handle a loaded domain tool.

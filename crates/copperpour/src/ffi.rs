@@ -89,6 +89,16 @@ impl StartupRefusal {
                 Some(path.display().to_string()),
                 format!("malformed_toml: {detail}"),
             ),
+            ConfigLoadError::InvalidSetting {
+                origin,
+                path,
+                detail,
+            } => (
+                "invalid_configuration",
+                origin.as_str(),
+                Some(path.display().to_string()),
+                format!("invalid_setting: {detail}"),
+            ),
         };
         Self {
             outcome: "failed",

@@ -850,7 +850,8 @@ in `copperpour.toml` in the working directory, or a `settings.json` beside the b
 startup, so `tools/list` carries all 339 tools from the first call.
 
 It is off by default because it costs what the router exists to save: roughly
-25K tokens per listing instead of ~2K. Turn it on only if your client needs it.
+127,000 tokens (~506 KB) per listing instead of ~4,600 (~18 KB). Turn it on only
+if your client needs it.
 
 Note that `auto_load_toolsets` does **not** solve this. It loads a toolset when
 a tool from it is *called*, which helps only a client that already knows the
@@ -954,8 +955,8 @@ every tool resolves with no further loading. Prefer
 `settings.json` beside the binary — a harness-spawned server may run with a
 redirected environment that never sees a user-profile config file. Then
 restart the Muse session: Muse does not respawn a running MCP server, so the
-setting takes effect on the next session start. Cost is the usual ~25K tokens
-per listing instead of ~2K.
+setting takes effect on the next session start. Cost is the usual ~127,000
+tokens (~506 KB) per listing instead of ~4,600 (~18 KB).
 
 ## Plugin doesn't appear in KiCad
 

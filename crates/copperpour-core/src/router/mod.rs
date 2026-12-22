@@ -37,6 +37,11 @@ impl ToolRouter {
         registry::ALL_TOOLSETS
     }
 
+    /// Refuse a `startup_tools` name that is no tool or toolset.
+    pub fn check_startup_tools(&self, names: &[String]) -> anyhow::Result<()> {
+        self.0.startup_catalogue(Some(names)).map(drop)
+    }
+
     pub async fn load(&self, name: &str) -> Option<Vec<ToolDef>> {
         self.0.load(name).await
     }

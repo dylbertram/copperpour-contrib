@@ -358,12 +358,12 @@ impl<F: ContextFlavor> McpHandler<F> {
         hooks: Arc<dyn ServerHooks<F>>,
     ) -> anyhow::Result<Self> {
         // Load only the starter kit at startup so baseline `tools/list` stays small
-        // (~2K tokens, not ~23K). The LLM expands on demand via `load_toolset`.
+        // (~5K tokens, not ~127K). The LLM expands on demand via `load_toolset`.
         //
         // `eager_toolsets` opts out of that for clients that cache the initial
         // tool list and ignore `notifications/tools/list_changed` — for those,
         // a tool missing from the first listing is permanently uncallable
-        // (#134, #169). Costs ~25K tokens per listing, hence off by default.
+        // (#134, #169). Costs ~127K tokens per listing, hence off by default.
         if ctx.config.eager_toolsets {
             ctx.tool_router().load_all().await;
         } else {
@@ -864,7 +864,7 @@ impl<F: ContextFlavor> McpHandler<F> {
             ),
             Era::Modern => (
                 access.call_tool_refusal(target),
-                Some(access.listed(target)),
+                Some(self.lists_modern(target)),
             ),
         };
         if let Some(

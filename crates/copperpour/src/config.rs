@@ -48,6 +48,12 @@ pub enum ConfigLoadError {
         path: PathBuf,
         detail: String,
     },
+    #[error("configuration file '{}' ({}) has an invalid setting: {detail}", .path.display(), .origin.as_str())]
+    InvalidSetting {
+        origin: ConfigLoadOrigin,
+        path: PathBuf,
+        detail: String,
+    },
 }
 
 /// Log which configuration file configured the running process.
@@ -501,7 +507,7 @@ impl Config {
         })?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-        match ext {
+        let config: Self = match ext {
             "json" => {
                 serde_json::from_str(&content).map_err(|err| ConfigLoadError::MalformedJson {
                     origin,
@@ -514,7 +520,17 @@ impl Config {
                 path: path.to_path_buf(),
                 detail: err.to_string(),
             }),
+        }?;
+        if let Some(names) = &config.startup_tools {
+            copperpour_core::router::ToolRouter::new()
+                .check_startup_tools(names)
+                .map_err(|err| ConfigLoadError::InvalidSetting {
+                    origin,
+                    path: path.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
         }
+        Ok(config)
     }
 }
 

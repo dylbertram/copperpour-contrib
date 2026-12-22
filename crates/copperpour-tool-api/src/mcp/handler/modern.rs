@@ -215,7 +215,7 @@ impl<F: ContextFlavor> McpHandler<F> {
         tools
     }
 
-    fn lists_modern(&self, name: &str) -> bool {
+    pub(super) fn lists_modern(&self, name: &str) -> bool {
         self.startup.get(name).is_some()
             || self
                 .modern_meta_tools()
