@@ -15,6 +15,13 @@ For saved-file reads, `file_not_found` can mean missing **or unreadable**.
 Check the message before creating a file. For a denied read, check permissions
 or close the program blocking read sharing on Windows and retry.
 
+When `kicad-cli` refuses a child sheet (KiCad 11), `export_schematic_svg`,
+`export_schematic_pdf`, `render_schematic_png`, `get_schematic_view`,
+`set_visual_baseline`, `compare_visual_baseline` and `snapshot_project` plot its first
+placement from the project root using the project's title block and references, adding
+`plotted_from_root` (`root`, `page`, `other_pages`). `export_bom`, `generate_netlist`
+and `export_netlist` return `invalid_argument` naming the root and write nothing.
+
 ## Overview
 
 - **28 toolsets** organized into 10 categories
