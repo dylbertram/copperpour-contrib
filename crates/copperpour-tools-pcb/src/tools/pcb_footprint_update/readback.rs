@@ -1,5 +1,5 @@
 use super::apply::{TextEffects, text_effects};
-use super::normalize::{changed_domains, degrees_modulo, normalized_items};
+use super::normalize::{changed_domains, degrees_modulo, normalized_items, normalized_pads};
 use super::plan::{ChangedDomain, PlannedUpdate, PreservedState, UpdatePlan};
 use crate::mcp::protocol::CallToolResult;
 use anyhow::Context;
@@ -234,9 +234,7 @@ pub(super) fn verify_post_commit_readback(
             ));
         }
         if let Some(expected) = &change.expected_pads {
-            let matches = observed.definition.as_ref().is_some_and(|definition| {
-                normalized_items(definition, "Pad").is_ok_and(|pads| &pads == expected)
-            });
+            let matches = normalized_pads(observed).is_ok_and(|pads| &pads == expected);
             if !matches {
                 return Err(format!(
                     "updated footprint '{}' does not hold the planned pad definitions in post-commit readback",
