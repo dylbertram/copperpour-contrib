@@ -1,0 +1,15 @@
+### Pin-route `detour` and `batch_add_no_connect` `pins` (minor release)
+
+`connect_pins` and `batch_connect_pins` accept an optional `detour` boolean, defaulting
+to `false`. Replies add `wires` and `junctions_added` on `connect_pins`, and `routes`
+when at least one route is drawn and `hint` on `batch_connect_pins`. When a route is
+refused without `detour`, the refusal `reasons` are unchanged, and `connect_pins`
+appends a sentence noting that `detour: true` exists and none was tried.
+
+`batch_add_no_connect` accepts an optional `pins` array of `{reference, pin_number?}`
+entries, and `positions` is now optional when `pins` is given. Replies to `pins` calls
+include `already_present` and `skipped` in addition to `added_count`, `added`, and
+`errors`. Calls using only `positions` behave as before.
+
+Existing callers need no change unless they compare full reply objects or refusal message
+strings for exact equality.
