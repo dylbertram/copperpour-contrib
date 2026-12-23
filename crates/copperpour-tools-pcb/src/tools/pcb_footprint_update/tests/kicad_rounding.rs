@@ -1,0 +1,103 @@
+//! Stock footprints KiCad 10 placed off the right angles, as KiCad 11 reports
+//! them: a pad or a rule-area corner is 1 nm from its library place (#1811,
+//! `kicad11_rounding_ipc.README.md`).
+
+use super::*;
+use kiapi::board::types::{FootprintInstance, Pad};
+use kiapi::common::types::Distance;
+use serde_json::json;
+
+const TAG_CONNECT: &str = include_str!(
+    "../../../../../copperpour-core/tests/fixtures/rule_areas_tag_connect_kicad10.kicad_mod"
+);
+const TAG_CONNECT_BACK_22_5: &[u8] = include_bytes!(
+    "../../../../../copperpour-core/tests/fixtures/kicad11_rounding_tag_connect_back_22_5_ipc.bin"
+);
+const TAG_CONNECT_BACK_37: &[u8] = include_bytes!(
+    "../../../../../copperpour-core/tests/fixtures/kicad11_rounding_tag_connect_back_37_ipc.bin"
+);
+
+fn packed(footprint: &FootprintInstance) -> prost_types::Any {
+    builders::pack_any(footprint, "kiapi.board.types.FootprintInstance")
+}
+
+/// The served dry run for a captured footprint against `source` as its
+/// library.
+async fn plan(capture: &[u8], source: &str) -> serde_json::Value {
+    let placed = decode_captured_footprint(capture);
+    let id = placed.definition.as_ref().unwrap().id.as_ref().unwrap();
+    let (_temp, board) = library_project(&id.library_nickname, &id.entry_name, source);
+    let mock = spawn_planner_mock_on(&board, vec![packed(&placed)], false, true, (11, 0, 0));
+    let handler = served(mock.kicad.address()).await;
+    result_json(&served_call(&handler, json!({ "board": board })).await)
+}
+
+#[tokio::test]
+async fn a_pad_or_rule_area_kicad_rounded_plans_nothing() {
+    for capture in [TAG_CONNECT_BACK_22_5, TAG_CONNECT_BACK_37] {
+        let plan = plan(capture, TAG_CONNECT).await;
+        assert_eq!(plan["status"], "noop", "{plan}");
+        assert_eq!(plan["coverage"]["unchanged"]["planned"], 1, "{plan}");
+    }
+}
+
+#[tokio::test]
+async fn a_pad_or_rule_area_moved_10_nm_is_still_planned() {
+    // The first pad is the one KiCad rounded.
+    let pads = [
+        ("(at 2.54 -1.016)", "(at 2.54001 -1.016)"),
+        ("(at 2.54 -1.016)", "(at 2.54 -1.01601)"),
+        ("(at -1.27 0.635)", "(at -1.27001 0.635)"),
+        ("(at -1.27 0.635)", "(at -1.27 0.63501)"),
+    ];
+    let corners = [
+        ("(xy 1.27 -0.635)", "(xy 1.27001 -0.635)"),
+        ("(xy 1.27 -0.635)", "(xy 1.27 -0.63501)"),
+    ];
+    let pads = pads.map(|edit| (TAG_CONNECT_BACK_22_5, edit, "pads"));
+    let corners = corners.map(|edit| (TAG_CONNECT_BACK_37, edit, "rule_areas"));
+    for (capture, (from, to), domain) in pads.into_iter().chain(corners) {
+        assert_eq!(TAG_CONNECT.matches(from).count(), 1, "{from}");
+        let plan = plan(capture, &TAG_CONNECT.replace(from, to)).await;
+        assert_eq!(
+            plan["changes"][0]["changed_domains"],
+            json!([domain]),
+            "{to}: {plan}"
+        );
+    }
+}
+
+/// KiCad 11 rounds a pad as it takes it, so the readback right after the
+/// commit already holds the captured places, not the ones sent. The removed
+/// clearances have every pad compared a second time (`expected_pads`).
+#[tokio::test]
+async fn an_applied_pad_kicad_rounded_is_confirmed() {
+    let held = decode_captured_footprint(TAG_CONNECT_BACK_22_5);
+    let mut before = held.clone();
+    for item in &mut before.definition.as_mut().unwrap().items {
+        if item.type_url.ends_with(".Pad") {
+            let mut pad = Pad::decode(item.value.as_slice()).unwrap();
+            pad.position.as_mut().unwrap().x_nm += 100_000;
+            pad.copper_clearance_override = Some(Distance { value_nm: 100_000 });
+            item.value = pad.encode_to_vec();
+        }
+    }
+    let id = held.definition.as_ref().unwrap().id.as_ref().unwrap();
+    let (_temp, board) = library_project(&id.library_nickname, &id.entry_name, TAG_CONNECT);
+    let mock = spawn_planner_mock_with_readback(
+        &board,
+        vec![packed(&before)],
+        false,
+        true,
+        (11, 0, 0),
+        true,
+        Some(vec![packed(&held)]),
+    );
+    let handler = served(mock.kicad.address()).await;
+    let plan = result_json(&served_call(&handler, json!({ "board": board })).await);
+    assert_eq!(plan["changes"][0]["changed_domains"], json!(["pads"]));
+    let revision = &plan["plan_revision"];
+    let apply = json!({ "board": board, "dry_run": false, "expected_plan_revision": revision });
+    let applied = result_json(&served_call(&handler, apply).await);
+    assert_eq!(applied["status"], "applied", "{applied}");
+}
