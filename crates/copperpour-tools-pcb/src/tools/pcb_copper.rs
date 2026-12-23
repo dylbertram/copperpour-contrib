@@ -13,6 +13,7 @@
 //! stitching in `apply_copper`'s shape, without writing.
 //! `plan_edge_stitching` proposes a via fence along the board edge, also
 //! without writing (#1600).
+//! `expand_copper_layers` adds inner copper layers (#80).
 
 use crate::tools::ToolDef;
 
@@ -27,6 +28,7 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
         super::pcb_item_query::tool(),
         super::pcb_zone_stitching::tool(),
         super::pcb_zone_stitching::edge_stitching_tool(),
+        super::pcb_copper_layers::tool(),
     ];
     tools.extend(super::pcb_teardrops::tools());
     tools
