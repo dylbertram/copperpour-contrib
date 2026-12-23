@@ -84,6 +84,43 @@ pub const DRC_CHECKS: &[&str] = &[
     "zones_intersect",
 ];
 
+/// One check: KiCad 11 renamed it and extended it to graphics.
+const TEXT_THICKNESS: &str = "text_thickness";
+const LINE_WIDTH: &str = "line_width";
+
+/// The key a project file has for `check`.
+fn file_key(check: &str, line_width_names: bool) -> &str {
+    match check {
+        TEXT_THICKNESS | LINE_WIDTH if line_width_names => LINE_WIDTH,
+        LINE_WIDTH => TEXT_THICKNESS,
+        other => other,
+    }
+}
+
+/// Whether the project's `board.design_settings` has KiCad 11's names for the
+/// silkscreen text thickness settings, `line_width` and `min_silk_line_width`.
+/// Its schema 4 renamed them, and it reads the old names only while migrating
+/// an older section (11.0.0-rc1, `BOARD_DESIGN_SETTINGS::migrateSchema3to4`).
+pub(super) fn has_line_width_names(project: &serde_json::Value) -> bool {
+    project["board"]["design_settings"]["meta"]["version"]
+        .as_u64()
+        .is_some_and(|version| version >= 4)
+}
+
+/// Give a section that has no version KiCad 10's, so that KiCad 11 migrates
+/// the old names just written there: it migrates no section without one
+/// (11.0.0-rc1, `NESTED_SETTINGS::LoadFromFile`).
+pub(super) fn record_schema_for_old_names(project: &mut serde_json::Value) {
+    if let Some(settings) = project
+        .pointer_mut("/board/design_settings")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        settings
+            .entry("meta")
+            .or_insert_with(|| json!({ "version": 2 }));
+    }
+}
+
 /// What `SeverityToString` writes (`common/widgets/ui_common.cpp:67-75`).
 const SEVERITIES: &[&str] = &["error", "warning", "ignore"];
 
@@ -93,6 +130,9 @@ pub(super) fn tool<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
         "Set the severity of DRC checks in the project file: `severities` maps a check, by \
          the key KiCad gives it in the .kicad_pro (e.g. silk_edge_clearance), to error, \
          warning or ignore. A check is one KiCad 10.0.6 has or one the file already names. \
+         text_thickness and line_width are one check, which KiCad 11 renamed and extended to \
+         silkscreen graphics; either sets it under the name the file's version reads, given as \
+         `key` in the reply where it is not the one passed. \
          Changes only the checks named, under board.design_settings.rule_severities, and \
          run_drc reports by them from its next run; a check set to ignore is not run at all, \
          and run_drc names it in ignored_checks. The reply gives each check's previous and \
@@ -164,11 +204,12 @@ pub async fn handle_set_drc_severity(
     };
     let mut settings: serde_json::Value = serde_json::from_str(&read)
         .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", project.display()))?;
+    let line_width_names = has_line_width_names(&settings);
     let stored = rule_severities(&mut settings, &project)?;
 
     let unknown: Vec<&str> = requested
         .iter()
-        .map(|(check, _)| check.as_str())
+        .map(|(check, _)| file_key(check, line_width_names))
         .filter(|check| !DRC_CHECKS.contains(check) && !stored.contains_key(*check))
         .collect();
     if !unknown.is_empty() {
@@ -189,11 +230,21 @@ pub async fn handle_set_drc_severity(
 
     let mut severities = serde_json::Map::new();
     let mut changed = false;
-    for (check, severity) in requested {
+    let mut old_name = false;
+    for (check, severity) in &requested {
+        let key = file_key(check, line_width_names);
+        old_name |= key == TEXT_THICKNESS;
         let current = json!(severity);
-        let previous = stored.insert(check.clone(), current.clone());
+        let previous = stored.insert(key.to_string(), current.clone());
         changed |= previous.as_ref() != Some(&current);
-        severities.insert(check, json!({ "previous": previous, "current": current }));
+        let mut reply = json!({ "previous": previous, "current": current });
+        if key != check {
+            reply["key"] = json!(key);
+        }
+        severities.insert(check.clone(), reply);
+    }
+    if old_name {
+        record_schema_for_old_names(&mut settings);
     }
     // Saving the severities the file already holds would rewrite the whole
     // project file for a call that decided nothing.
@@ -259,6 +310,12 @@ fn read_severities(
         return Err(invalid_arg(
             "severities",
             "must name at least one DRC check",
+        ));
+    }
+    if requested.contains_key(TEXT_THICKNESS) && requested.contains_key(LINE_WIDTH) {
+        return Err(invalid_arg(
+            "severities",
+            "text_thickness and line_width are the same DRC check; name one of them",
         ));
     }
     let mut read = Vec::new();
