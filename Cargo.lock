@@ -404,6 +404,7 @@ dependencies = [
  "dirs",
  "fs4",
  "libc",
+ "nng",
  "prost",
  "same-file",
  "serde",
