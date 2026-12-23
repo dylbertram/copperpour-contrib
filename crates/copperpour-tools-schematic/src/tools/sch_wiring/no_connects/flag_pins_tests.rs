@@ -281,3 +281,32 @@ async fn a_save_right_after_the_write_leaves_the_outcome_uncertain() {
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
 }
+
+#[tokio::test]
+async fn a_flag_lands_where_kicad_reads_the_pin() {
+    let placed = "(lib_id \"Connector_Generic:Conn_01x06\")\n\t\t(at 127 76.2 ";
+    let source = fixture(CONNECTOR);
+    let turned =
+        |angle: &str| source.replacen(&format!("{placed}0)"), &format!("{placed}{angle})"), 1);
+    // KiCad cuts 0.5 degrees to 0 and still loads the sheet.
+    let (_dir, path) = sheet(&turned("0.5"));
+    assert_ne!(turned("0.5"), source);
+    let body = flag(&path, json!([{ "reference": "J1" }])).await;
+    assert_eq!(named(&body["added"]), [("J1", "6")], "{body}");
+    assert_eq!(flags(&path).last(), Some(&(121.92, 83.82)));
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("{placed}0.5)"))
+    );
+
+    // It does not load a part at 45 degrees, and of two positions uses the last.
+    for unreadable in ["45", "0)\n\t\t(at 127 76.2 0"] {
+        let (_dir, path) = sheet(&turned(unreadable));
+        assert_ne!(turned(unreadable), source);
+        let body = flag(&path, json!([{ "reference": "J1" }])).await;
+        assert_eq!(body["error"]["kind"], "plan_blocked", "{body}");
+        assert!(body["error"]["reasons"][0].as_str().unwrap().contains("J1"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), turned(unreadable));
+    }
+}
