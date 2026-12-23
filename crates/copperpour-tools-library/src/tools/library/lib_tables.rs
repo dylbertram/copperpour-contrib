@@ -1237,18 +1237,15 @@ pub async fn handle_list_symbol_libraries<F: crate::tools::ContextFlavor>(
 }
 
 /// Root S-expression element for a lib-table file, decided by its filename:
-/// `sym-lib-table` uses `sym_lib_table`, everything else (`fp-lib-table`)
-/// uses `fp_lib_table`. Credit: first diagnosed in PR #54 (presire) — the
+/// `sym-lib-table` uses `sym_lib_table`, `design-block-lib-table` uses
+/// `design_block_lib_table`, everything else (`fp-lib-table`) uses
+/// `fp_lib_table`. Credit: first diagnosed in PR #54 (presire) — the
 /// hardcoded `fp_lib_table` scaffold produced symbol tables KiCad rejects.
 pub fn table_root_element(table_path: &Path) -> &'static str {
-    let is_sym = table_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.contains("sym"));
-    if is_sym {
-        "sym_lib_table"
-    } else {
-        "fp_lib_table"
+    match table_path.file_name().and_then(|n| n.to_str()) {
+        Some(DESIGN_BLOCK_TABLE) => "design_block_lib_table",
+        Some(name) if name.contains("sym") => "sym_lib_table",
+        _ => "fp_lib_table",
     }
 }
 
@@ -1372,6 +1369,55 @@ pub(super) async fn register_in_lib_table(
             .await?
             .map_err(|error| anyhow::anyhow!(error.reason()))?;
     Ok(registration.repaired_root)
+}
+
+/// The file name of KiCad's design-block library tables.
+const DESIGN_BLOCK_TABLE: &str = "design-block-lib-table";
+
+/// The folder of the design-block library `nickname`, from the table beside
+/// the board in `project_dir` or KiCad's global one. `None` when neither names
+/// it; the refusal says which table or row cannot be used.
+pub fn design_block_library(
+    project_dir: &Path,
+    nickname: &str,
+) -> Result<Option<PathBuf>, CallToolResult> {
+    let rows = searched_libraries(
+        crate::tools::kicad_config_dir().map(|dir| dir.join(DESIGN_BLOCK_TABLE)),
+        Some(project_dir.join(DESIGN_BLOCK_TABLE)),
+    )?;
+    let Some(row) = rows.iter().find(|row| row["nickname"] == nickname) else {
+        return Ok(None);
+    };
+    match row["path"].as_str() {
+        Some(path) => Ok(Some(PathBuf::from(path))),
+        None => Err(invalid_arg(
+            "library",
+            format!(
+                "the folder of '{nickname}', {}, cannot be found",
+                row["uri"]
+            ),
+        )),
+    }
+}
+
+/// Create `<nickname>.kicad_blocks` in `project_dir` and name it in the
+/// design-block table there.
+pub async fn create_design_block_library(
+    project_dir: &Path,
+    nickname: &str,
+) -> anyhow::Result<Result<PathBuf, CallToolResult>> {
+    let folder = format!("{nickname}.kicad_blocks");
+    let path = project_dir.join(&folder);
+    std::fs::create_dir_all(&path)?;
+    let registered = register_in_lib_table_with_policy(
+        &project_dir.join(DESIGN_BLOCK_TABLE),
+        nickname,
+        &format!("${{KIPRJMOD}}/{folder}"),
+        "KiCad",
+        false,
+    )
+    .await?;
+    Ok(registered.map(|_| path).map_err(|error| error.refusal()))
 }
 
 async fn register_in_lib_table_with_policy(
