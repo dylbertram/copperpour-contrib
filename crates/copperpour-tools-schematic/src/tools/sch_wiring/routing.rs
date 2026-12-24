@@ -7,11 +7,12 @@ use super::pin_contact::kicad_reads_symbol_angle;
 use super::pin_contact::placed_pin_definition;
 use super::wires::Routed;
 use super::wires::insert_wire_with_exits;
-use super::wires::insert_wire_with_junctions;
+use super::wires::insert_wire_with_uuids;
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::NamedPin;
 use crate::tools::sch_connectivity::{
-    COINCIDENT_TOLERANCE as TOLERANCE, schematic_pin_endpoint, schematic_point_on_wire,
+    COINCIDENT_TOLERANCE as TOLERANCE, coincident, same_schematic_point, schematic_pin_endpoint,
+    schematic_point_on_wire,
 };
 use crate::tools::sch_layout_score::collinear_overlap;
 use copperpour_schematic_editor::types::fmt_f64;
@@ -242,15 +243,7 @@ pub(super) fn route_on_sheet(
         return Ok(Err(ConnectionRefusal::Blocked(refused)));
     }
     for points in clear_detours(before, start, end) {
-        let Ok(routed) = guard.draw(content, before, "detour", points)? else {
-            continue;
-        };
-        // The writer also dots a T of other wires within 0.01 mm of the route.
-        let on_route = |&dot: &(f64, f64)| {
-            let mut wires = routed.wires.iter();
-            wires.any(|wire| schematic_point_on_wire(dot, wire))
-        };
-        if routed.junctions.iter().all(on_route) {
+        if let Ok(routed) = guard.draw(content, before, "detour", points)? {
             return Ok(Ok(routed));
         }
     }
@@ -385,9 +378,15 @@ pub(crate) fn route_paths(from: (f64, f64), to: (f64, f64)) -> RoutePaths {
     }
 }
 
+/// Dots only points exactly on the route: a T of other wires close to it would
+/// be joined by its dot.
 pub(crate) fn draw_route(content: &str, points: &[(f64, f64)]) -> String {
     points.windows(2).fold(content.to_owned(), |c, leg| {
-        insert_wire_with_junctions(c, leg[0].0, leg[0].1, leg[1].0, leg[1].1)
+        let tree = parse_sexp(&c).ok();
+        let exits = tree.as_ref().map(crate::tools::junction_exit_points);
+        let new_uuid = copperpour_sexp::writer::new_uuid;
+        let exits = exits.unwrap_or_default();
+        insert_wire_with_uuids(c, tree.as_ref(), &exits, leg[0], leg[1], true, new_uuid)
     })
 }
 
@@ -505,6 +504,8 @@ pub(crate) struct RouteGuard {
     a: (f64, f64),
     /// What sits at each point, in sheet order, so one join is reported once.
     terminals: Vec<Terminal>,
+    /// The wires on no allowed net, with the net each is on.
+    foreign_wires: Vec<(Wire, String)>,
     /// Named-pin routes use the selected pin functions to derive power drivers.
     saved_pins: Option<crate::tools::PlacedPinsByReference>,
 }
@@ -515,6 +516,13 @@ pub(super) struct Terminal {
     root: crate::tools::sch_connectivity::NetRoot,
     /// ` on net X`, or empty when nothing names the net.
     net: String,
+}
+
+impl Terminal {
+    fn describe(&self) -> String {
+        let (x, y) = (fmt_f64(self.at.0), fmt_f64(self.at.1));
+        format!("{} at ({x}, {y}){}", self.descs.join(" and "), self.net)
+    }
 }
 
 impl RouteGuard {
@@ -663,10 +671,19 @@ impl RouteGuard {
                 .filter(|l| Some(l.net.as_str()) == power_net)
                 .map(|l| graph.root_at(l.x, l.y)),
         );
+        let foreign_wires = wires
+            .iter()
+            .filter_map(|wire| {
+                let root = graph.root_at(wire.x1, wire.y1);
+                let net = graph.name_of_root(root).map(|n| format!(" on net {n}"));
+                (!allowed.contains(&root)).then(|| (wire.clone(), net.unwrap_or_default()))
+            })
+            .collect();
         RouteGuard {
             allowed,
             a: ends[0],
             terminals,
+            foreign_wires,
             saved_pins: saved.then_some(pins),
         }
     }
@@ -702,8 +719,13 @@ impl RouteGuard {
         let old_wires: HashSet<_> = extract_wires(before).into_iter().map(|w| w.uuid).collect();
         let mut wires = extract_wires(&after);
         wires.retain(|wire| !old_wires.contains(&wire.uuid));
-        let old_junctions = extract_junctions(before);
         let mut junctions = extract_junctions(&after);
+        if let Some(touched) = self.undotted_contact(&wires, &junctions) {
+            return Ok(Err(format!(
+                "the {candidate} would touch {touched} without a junction dot, which KiCad 11 joins"
+            )));
+        }
+        let old_junctions = extract_junctions(before);
         junctions.retain(|dot| !old_junctions.contains(dot));
         Ok(Ok(Routed {
             content: routed,
@@ -711,6 +733,32 @@ impl RouteGuard {
             wires,
             junctions,
         }))
+    }
+
+    /// Another net's pin on one of the route's `legs`, or a wire end on one within
+    /// 0.01 mm of its end, with none of the sheet's `dots` on it. KiCad 11 joins it.
+    /// The net graph follows KiCad 10, which does not, and the writer takes such a
+    /// wire end for the leg's own.
+    fn undotted_contact(&self, legs: &[Wire], dots: &[(f64, f64)]) -> Option<String> {
+        let touches = |at: (f64, f64)| {
+            legs.iter().any(|leg| schematic_point_on_wire(at, leg))
+                && !dots.iter().any(|&dot| same_schematic_point(dot, at))
+        };
+        let foreign = |t: &&Terminal| !self.allowed.contains(&t.root) && touches(t.at);
+        if let Some(t) = self.terminals.iter().find(foreign) {
+            return Some(t.describe());
+        }
+        let near_end = |at| {
+            legs.iter()
+                .flat_map(Wire::ends)
+                .any(|end| coincident(at, end))
+        };
+        self.foreign_wires.iter().find_map(|(wire, net)| {
+            let mut ends = wire.ends().into_iter();
+            let (x, y) = ends.find(|&at| touches(at) && near_end(at))?;
+            let (x, y) = (fmt_f64(x), fmt_f64(y));
+            Some(format!("a wire end at ({x}, {y}){net}"))
+        })
     }
 
     /// Why the `candidate` sheet in `after` is refused, or `None` when its
@@ -768,15 +816,7 @@ impl RouteGuard {
         self.terminals
             .iter()
             .filter(|t| !self.allowed.contains(&t.root) && graph.root_at(t.at.0, t.at.1) == routed)
-            .map(|t| {
-                format!(
-                    "{} at ({}, {}){}",
-                    t.descs.join(" and "),
-                    fmt_f64(t.at.0),
-                    fmt_f64(t.at.1),
-                    t.net
-                )
-            })
+            .map(Terminal::describe)
             .collect()
     }
 }
@@ -787,5 +827,7 @@ mod coincident_route_tests;
 mod detour_tests;
 #[cfg(test)]
 mod diagonal_route_join_tests;
+#[cfg(test)]
+mod near_miss_tests;
 #[cfg(test)]
 mod saved_route_power_tests;
