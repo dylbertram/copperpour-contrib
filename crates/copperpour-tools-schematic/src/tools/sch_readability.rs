@@ -41,7 +41,8 @@ fn overlap_tool_def<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
              wires crossing label text or visible power symbol Value text (`wire_label_overlap`), \
              wires crossing visible Reference or Value text on ordinary symbols \
              (`wire_field_overlap`), wires crossing a drawn pin name or number \
-             (`wire_pin_text_overlap`), and visible Reference/Value text overlapping its own \
+             (`wire_pin_text_overlap`), wires touching a visible pin's lead but not its tip, \
+             which KiCad does not connect (`wire_pin_overlap`), and visible Reference/Value text overlapping its own \
              body (`field_own_body_overlap`) or pin stroke (`field_own_pin_overlap`). \
              Reports any symbol whose embedded \
              geometry could not be resolved and used the origin fallback instead, and in \
@@ -66,7 +67,9 @@ pub(super) fn compare_tool_def<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
     tool!(
         "compare_schematic_layout",
         "Score a saved schematic sheet, optionally comparing it with a saved baseline. \
-         Counts undotted wire crossings and wire-to-symbol clearance violations below 0.381 mm. \
+         Counts undotted wire crossings and wire-to-symbol clearance violations below 0.381 mm, \
+         and lists up to 50 of each in `wire_hazard_locations`: position and wires of a crossing, \
+         wire and symbol of a clearance violation (null when bounds_unresolved is not empty). \
          Counts wires crossing visible Reference or Value text on ordinary symbols \
          and wires crossing drawn pin names or numbers. \
          Before ranking layout changes, check pin connectivity, which bus sheet pins \
@@ -102,6 +105,10 @@ pub(super) fn compare_tool_def<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
 #[cfg(test)]
 #[path = "sch_overlap_tests.rs"]
 mod overlap_tests;
+
+#[cfg(test)]
+#[path = "wire_over_pin_tests.rs"]
+mod wire_over_pin_tests;
 
 #[cfg(test)]
 #[path = "wire_pin_text_tests.rs"]
