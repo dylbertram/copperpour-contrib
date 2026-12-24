@@ -60,10 +60,11 @@ async fn a_route_joins_and_dots_only_its_own_pins() {
             &[(165.1, 156.21), (165.1, 168.91), (190.5, 168.91)],
             &[],
         ),
+        // R10's wire runs down through the corner, so the route starts there.
         // KiCad 11 alone already joins R10 to R11, through that T.
         (
             [("R10", "2", (170.18, 49.535)), ("R8", "2", (165.1, 54.61))],
-            &[(170.18, 49.535), (170.18, 54.61), (165.1, 54.61)],
+            &[(170.18, 54.61), (165.1, 54.61)],
             &[(170.18, 54.61)],
         ),
         // The wires of R10 and R11 form a T 0.005 mm below the first leg.
