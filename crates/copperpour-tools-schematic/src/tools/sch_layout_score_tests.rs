@@ -39,7 +39,13 @@ async fn only_preview_comparison_excludes_mandatory_lead_length() {
         .expect("fixture has a 2.54 mm wire");
     let omitted = BTreeSet::from([stub.uuid.unwrap()]);
     let all = BTreeSet::new();
-    let baseline = compare(&handler, &sheet, &sheet, &[]).await;
+    let mut baseline = compare(&handler, &sheet, &sheet, &[]).await;
+    // Only the tool's own reply says where the hazards are.
+    let locations = baseline
+        .as_object_mut()
+        .unwrap()
+        .remove("wire_hazard_locations");
+    assert!(locations.is_some(), "{baseline}");
     let shared = super::compare_layout(&tree, Some(&tree), &[], [&all; 2]).json();
     assert_eq!(shared, baseline);
     let preview = super::compare_layout(&tree, Some(&tree), &[], [&all, &omitted]).json();
