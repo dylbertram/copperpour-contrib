@@ -21,6 +21,14 @@
 //! custom rule, when it is the only key an excluded finding can be; and `null`
 //! otherwise. A check this DRC does not run, or stops recording at KiCad's
 //! per-check limit, excludes nothing, as in KiCad's own run.
+//!
+//! KiCad 11 stores `{"marker": ..., "comment": ...}` objects instead, the
+//! ProtoJSON of `kiapi.board.DrcExclusion` (`pcbnew/drc/drc_exclusion.cpp`),
+//! and migrates older entries when it saves. It matches them on the whole
+//! marker, `unconnected_items` included (apart from the layer), so each names
+//! the items of the finding it excludes. No tool writes them: in 11.0.0-rc1 the
+//! DRC that follows `SetBoardDesignRules` drops the exclusions it added and
+//! restores the ones it removed.
 
 use super::{ToolContext, ToolDef, board_source, drc, get_path};
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
@@ -44,7 +52,8 @@ pub(super) fn tool<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
          cannot tell which exclusion or custom rule excluded a finding; `finding_indexes` \
          lists the excluded findings it can be. Refuses a project or custom rules file that changes \
          while DRC runs. It does not change exclusions: KiCad 10 has no supported API to add or remove an \
-         exclusion, so do that in KiCad's DRC dialog. Reads the saved files, so exclusions \
+         exclusion, and KiCad 11.0.0-rc1 loses such a change at its next DRC, so do that in \
+         KiCad's DRC dialog. Reads the saved files, so exclusions \
          KiCad has not saved yet are not seen.",
         json!({
             "type": "object",
@@ -61,24 +70,191 @@ pub(super) fn tool<F: crate::tools::ContextFlavor>() -> ToolDef<F> {
     .with_board_access(crate::tools::BoardAccess::CliSaved)
 }
 
+/// KiCad 11's `kiapi.board.DrcErrorType` names and the checks they are, from
+/// 11.0.0-rc1's `pcbnew/api/api_pcb_enums.cpp` and `pcbnew/drc/drc_item.cpp`.
+const KICAD_11_CHECKS: &[(&str, &str)] = &[
+    ("DRCET_ALLOWED_ITEMS", "items_not_allowed"),
+    ("DRCET_ANNULAR_WIDTH", "annular_width"),
+    ("DRCET_ASSERTION_FAILURE", "assertion_failure"),
+    ("DRCET_CLEARANCE", "clearance"),
+    ("DRCET_CONNECTION_WIDTH", "connection_width"),
+    ("DRCET_COPPER_OUTSIDE_BOARD", "copper_outside_board"),
+    ("DRCET_COPPER_SLIVER", "copper_sliver"),
+    ("DRCET_CREEPAGE", "creepage"),
+    ("DRCET_DANGLING_TRACK", "track_dangling"),
+    ("DRCET_DANGLING_VIA", "via_dangling"),
+    (
+        "DRCET_DIFF_PAIR_GAP_OUT_OF_RANGE",
+        "diff_pair_gap_out_of_range",
+    ),
+    (
+        "DRCET_DIFF_PAIR_UNCOUPLED_LENGTH_TOO_LONG",
+        "diff_pair_uncoupled_length_too_long",
+    ),
+    ("DRCET_DISABLED_LAYER_ITEM", "item_on_disabled_layer"),
+    ("DRCET_DRILLED_HOLES_COLOCATED", "holes_co_located"),
+    ("DRCET_DRILLED_HOLES_TOO_CLOSE", "hole_to_hole"),
+    ("DRCET_DRILL_OUT_OF_RANGE", "drill_out_of_range"),
+    ("DRCET_DUPLICATE_FOOTPRINT", "duplicate_footprints"),
+    ("DRCET_EDGE_CLEARANCE", "copper_edge_clearance"),
+    ("DRCET_EXTRA_FOOTPRINT", "extra_footprint"),
+    ("DRCET_FOOTPRINT", "footprint"),
+    ("DRCET_FOOTPRINT_FILTERS", "footprint_filters_mismatch"),
+    (
+        "DRCET_FOOTPRINT_SCALED_WITH_PADS",
+        "footprint_scaled_with_pads",
+    ),
+    ("DRCET_FOOTPRINT_TYPE_MISMATCH", "footprint_type_mismatch"),
+    ("DRCET_GENERIC_ERROR", "generic_error"),
+    ("DRCET_GENERIC_WARNING", "generic_warning"),
+    ("DRCET_HOLE_ASPECT_RATIO", "hole_aspect_ratio"),
+    ("DRCET_HOLE_CLEARANCE", "hole_clearance"),
+    ("DRCET_INVALID_OUTLINE", "invalid_outline"),
+    ("DRCET_ISOLATED_COPPER", "isolated_copper"),
+    ("DRCET_LENGTH_OUT_OF_RANGE", "length_out_of_range"),
+    ("DRCET_LIB_FOOTPRINT_ISSUES", "lib_footprint_issues"),
+    ("DRCET_LIB_FOOTPRINT_MISMATCH", "lib_footprint_mismatch"),
+    ("DRCET_LINE_WIDTH", "line_width"),
+    ("DRCET_MALFORMED_COURTYARD", "malformed_courtyard"),
+    (
+        "DRCET_MALFORMED_MICROVIA_STACK_SPAN",
+        "malformed_microvia_stack_span",
+    ),
+    ("DRCET_MICROVIA_CROSSES_CORE", "microvia_crosses_core"),
+    (
+        "DRCET_MICROVIA_DRILL_OUT_OF_RANGE",
+        "microvia_drill_out_of_range",
+    ),
+    (
+        "DRCET_MICROVIA_SPANS_DIELECTRICS",
+        "microvia_spans_dielectrics",
+    ),
+    ("DRCET_MICROVIA_STACK_DEPTH", "microvia_stack_depth"),
+    (
+        "DRCET_MICROVIA_STACK_NOT_FILLED",
+        "microvia_stack_not_filled",
+    ),
+    (
+        "DRCET_MIRRORED_TEXT_ON_FRONT_LAYER",
+        "mirrored_text_on_front_layer",
+    ),
+    ("DRCET_MISSING_COURTYARD", "missing_courtyard"),
+    ("DRCET_MISSING_FOOTPRINT", "missing_footprint"),
+    ("DRCET_MISSING_TUNING_PROFILE", "missing_tuning_profile"),
+    ("DRCET_NET_CHAIN_RETURN_PATH_BREAK", "net_chain_return_path"),
+    ("DRCET_NET_CHAIN_STUB_TOO_LONG", "net_chain_stub_length"),
+    (
+        "DRCET_NET_CHAIN_TUNING_PROFILES",
+        "net_chain_tuning_profiles",
+    ),
+    ("DRCET_NET_CONFLICT", "net_conflict"),
+    (
+        "DRCET_NONMIRRORED_TEXT_ON_BACK_LAYER",
+        "nonmirrored_text_on_back_layer",
+    ),
+    ("DRCET_NPTH_IN_COURTYARD", "npth_inside_courtyard"),
+    ("DRCET_OVERLAPPING_FOOTPRINTS", "courtyards_overlap"),
+    ("DRCET_PADSTACK", "padstack"),
+    ("DRCET_PADSTACK_INVALID", "padstack_invalid"),
+    ("DRCET_PAD_TH_WITH_NO_HOLE", "through_hole_pad_without_hole"),
+    ("DRCET_PTH_IN_COURTYARD", "pth_inside_courtyard"),
+    (
+        "DRCET_SCHEMATIC_FIELDS_PARITY",
+        "footprint_symbol_field_mismatch",
+    ),
+    ("DRCET_SCHEMATIC_PARITY", "footprint_symbol_mismatch"),
+    ("DRCET_SHORTING_ITEMS", "shorting_items"),
+    ("DRCET_SILK_CLEARANCE", "silk_overlap"),
+    ("DRCET_SILK_EDGE_CLEARANCE", "silk_edge_clearance"),
+    ("DRCET_SILK_MASK_CLEARANCE", "silk_over_copper"),
+    ("DRCET_SKEW_OUT_OF_RANGE", "skew_out_of_range"),
+    ("DRCET_SOLDERMASK_BRIDGE", "solder_mask_bridge"),
+    ("DRCET_STARVED_THERMAL", "starved_thermal"),
+    ("DRCET_TEXT_HEIGHT", "text_height"),
+    ("DRCET_TEXT_ON_EDGECUTS", "text_on_edge_cuts"),
+    ("DRCET_TRACKS_CROSSING", "tracks_crossing"),
+    ("DRCET_TRACK_ANGLE", "track_angle"),
+    (
+        "DRCET_TRACK_NOT_CENTERED_ON_VIA",
+        "track_not_centered_on_via",
+    ),
+    (
+        "DRCET_TRACK_ON_POST_MACHINED_LAYER",
+        "track_on_post_machined_layer",
+    ),
+    ("DRCET_TRACK_SEGMENT_LENGTH", "track_segment_length"),
+    ("DRCET_TRACK_WIDTH", "track_width"),
+    (
+        "DRCET_TUNING_PROFILE_IMPLICIT_RULES",
+        "tuning_profile_track_geometries",
+    ),
+    ("DRCET_UNCONNECTED_ITEMS", "unconnected_items"),
+    ("DRCET_UNRESOLVED_VARIABLE", "unresolved_variable"),
+    ("DRCET_VIA_COUNT_OUT_OF_RANGE", "too_many_vias"),
+    ("DRCET_VIA_DIAMETER", "via_diameter"),
+];
+
 struct Exclusion {
-    key: String,
+    /// As the project stores it: KiCad 10's key or KiCad 11's marker.
+    stored: Value,
     comment: Option<String>,
+    /// `None` for a check newer than `KICAD_11_CHECKS`.
+    check: Option<String>,
+    items: Vec<String>,
+    /// KiCad 10 matches an `unconnected_items` key without its items.
+    any_items: bool,
 }
 
 impl Exclusion {
-    fn check(&self) -> &str {
-        self.key.split('|').next().unwrap_or_default()
+    fn from_key(key: &str, comment: Option<String>) -> Self {
+        let check = key.split('|').next().unwrap_or_default();
+        Self {
+            stored: json!(key),
+            comment,
+            check: Some(check.to_owned()),
+            items: key.split('|').skip(1).map(str::to_owned).collect(),
+            any_items: check == UNCONNECTED,
+        }
     }
 
-    /// Whether KiCad could have excluded `finding` by this key.
+    /// ProtoJSON leaves out an empty comment and an empty item list.
+    fn from_proto_json(entry: &Value) -> Option<Self> {
+        let marker = entry.get("marker")?;
+        let error_type = marker.get("error_type")?.as_str()?;
+        let items = match marker.get("items") {
+            Some(items) => items
+                .as_array()?
+                .iter()
+                .map(|item| Some(item.get("value")?.as_str()?.to_owned()))
+                .collect::<Option<_>>()?,
+            None => Vec::new(),
+        };
+        let comment = match entry.get("comment") {
+            Some(comment) => comment.as_str()?,
+            None => "",
+        };
+        Some(Self {
+            stored: marker.clone(),
+            comment: Some(comment.to_owned()),
+            check: KICAD_11_CHECKS
+                .iter()
+                .find(|(name, _)| *name == error_type)
+                .map(|(_, check)| (*check).to_owned()),
+            items,
+            any_items: false,
+        })
+    }
+
+    /// Whether KiCad could have excluded `finding` by this exclusion.
     fn can_be(&self, finding: &DrcViolation) -> bool {
-        self.check() == finding.rule
-            && (finding.rule == UNCONNECTED
+        self.check
+            .as_ref()
+            .is_none_or(|check| *check == finding.rule)
+            && (self.any_items
                 || finding.items.iter().all(|item| {
                     item.uuid
-                        .as_deref()
-                        .is_some_and(|uuid| self.key.split('|').any(|field| field == uuid))
+                        .as_ref()
+                        .is_some_and(|uuid| self.items.contains(uuid))
                 }))
     }
 }
@@ -93,18 +269,15 @@ fn stored_exclusions(project: &Value) -> anyhow::Result<Vec<Exclusion>> {
     entries
         .iter()
         .map(|entry| match entry {
-            Value::String(key) => Ok(Exclusion {
-                key: key.clone(),
-                comment: None,
-            }),
+            Value::String(key) => Ok(Exclusion::from_key(key, None)),
             Value::Array(pair) => match pair.as_slice() {
-                [Value::String(key), Value::String(comment)] => Ok(Exclusion {
-                    key: key.clone(),
-                    comment: Some(comment.clone()),
-                }),
+                [Value::String(key), Value::String(comment)] => {
+                    Ok(Exclusion::from_key(key, Some(comment.clone())))
+                }
                 _ => anyhow::bail!("unrecognized DRC exclusion {entry}"),
             },
-            _ => anyhow::bail!("unrecognized DRC exclusion {entry}"),
+            _ => Exclusion::from_proto_json(entry)
+                .with_context(|| format!("unrecognized DRC exclusion {entry}")),
         })
         .collect()
 }
@@ -126,7 +299,7 @@ fn match_exclusions(
         .collect();
     let unconnected_keys = exclusions
         .iter()
-        .filter(|exclusion| exclusion.check() == UNCONNECTED)
+        .filter(|exclusion| exclusion.any_items)
         .count();
     exclusions
         .iter()
@@ -137,7 +310,7 @@ fn match_exclusions(
                 .collect();
             let matches = if found.is_empty() {
                 Some(false)
-            } else if exclusion.check() == UNCONNECTED {
+            } else if exclusion.any_items {
                 (found.len() == unconnected_keys).then_some(true)
             } else {
                 (!rules_exclude && found.iter().any(|&finding| explaining[finding] == [index]))
@@ -230,7 +403,7 @@ async fn handle_list_drc_exclusions(
         "project": project_path,
         "count": exclusions.len(),
         "exclusions": exclusions.iter().zip(matches).map(|(exclusion, (matches, found))| json!({
-            "exclusion": exclusion.key,
+            "exclusion": exclusion.stored,
             "comment": exclusion.comment,
             "matches_current_finding": matches,
             "finding_indexes": found,
@@ -405,6 +578,59 @@ mod tests {
         assert!(findings.iter().all(|finding| finding["comment"] == ""));
         assert_eq!(body["sources"]["exclusions"], "project_file");
         assert_eq!(body["sources"]["drc"], "kicad_cli");
+    }
+
+    /// Four exclusions as KiCad 11 saves them, with the findings they exclude:
+    /// `drc_exclusions_kicad11.README.md`. Unlike KiCad 10's
+    /// keys, each `unconnected_items` exclusion names its finding's items. A
+    /// check this build does not know is still matched on its items.
+    #[tokio::test]
+    async fn exclusions_saved_by_kicad_11_are_matched_on_their_items() {
+        for error_type in ["DRCET_SOLDERMASK_BRIDGE", "DRCET_LATER_CHECK"] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = board(dir.path(), "kicad11");
+            let project = board.with_extension("kicad_pro");
+            let text = std::fs::read_to_string(&project).unwrap();
+            std::fs::write(
+                &project,
+                text.replace("DRCET_SOLDERMASK_BRIDGE", error_type),
+            )
+            .unwrap();
+            let cli = fake_kicad_cli(dir.path(), &report("kicad11"), ["", ""]);
+            let body = call(&cli, &board).await;
+            assert_ne!(body["is_error"], true, "{body:#}");
+            assert_eq!(matches(&body), vec![json!(true); 4], "{error_type}");
+            let found: Vec<&Value> = body["exclusions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|exclusion| &exclusion["finding_indexes"])
+                .collect();
+            assert_eq!(json!(found), json!([[2], [3], [1], [0]]));
+            assert_eq!(body["exclusions"][0]["comment"], "");
+            assert_eq!(
+                body["exclusions"][3],
+                json!({
+                    "exclusion": {
+                        "error_type": error_type,
+                        "items": [
+                            {"value": "0e2937a2-3a1d-4500-820f-66413c730b12"},
+                            {"value": "b3a96f29-7750-4145-a994-dc4d3e682de0"}
+                        ],
+                        "marker_type": "MT_DRC",
+                        "position": {"x_nm": "115810000", "y_nm": "157800000"}
+                    },
+                    "comment": "reviewed and accepted",
+                    "matches_current_finding": true,
+                    "finding_indexes": [0],
+                })
+            );
+            assert_eq!(body["excluded_findings"][0]["rule"], "solder_mask_bridge");
+            assert_eq!(
+                body["excluded_findings"][0]["comment"],
+                "reviewed and accepted"
+            );
+        }
     }
 
     /// The via the key names is still dangling, but KiCad moved it, so the
