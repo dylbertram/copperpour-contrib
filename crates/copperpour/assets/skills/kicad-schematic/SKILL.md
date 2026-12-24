@@ -178,7 +178,8 @@ pattern.
 ### connect_pins
 
 Use for direct pin-to-pin connections. The tool chooses a straight wire or the
-clearer of two safe elbows. Read `path` rather than assuming horizontal-first.
+clearest safe route, stopping at a wire already drawn to either pin. Read `path` rather
+than assuming horizontal-first or that it begins and ends at the pins.
 
 ```
 connect_pins(schematic, ref1, pin1, ref2, pin2)
@@ -187,8 +188,12 @@ connect_pins(schematic, ref1, pin1, ref2, pin2)
 - Specify pins by pin number (from get_schematic_pin_locations)
 - Works best when pins are nearby and facing each other
 - If the straight wire or both elbows would join another net, the call is refused.
-  Pass `detour: true` to also try three-leg routes close to the pins, or use a label
+  Pass `detour: true` to also rank three-leg routes close to the pins alongside the
+  elbows, or use a label
 - `wires` gives the UUID of each new wire
+- `symbols_crossed` names any symbols the drawn wire runs through. Delete the new wire
+  UUIDs from `wires` with `batch_delete` and retry the pair with `detour: true`, or move
+  the part
 
 ### batch_add_no_connect
 
