@@ -121,12 +121,9 @@ async fn a_detour_between_pins_of_one_part_stays_outside_it() {
 #[tokio::test]
 async fn a_detour_does_not_lie_along_a_wire_or_bus() {
     let [_, (x1, lane), (x2, _), _] = AROUND_BOTH_ELBOWS;
-    let source = fixture(OBSTACLES);
-    let at = source.find("(symbol\n\t\t(lib_id").unwrap();
     let wire = copperpour_sexp::schematic::format_wire(x1 + 5.08, lane, x2 - 5.08, lane);
     for taken in [wire.clone(), wire.replace("(wire", "(bus")] {
-        let crowded = format!("{}{taken}\n{}", &source[..at], &source[at..]);
-        let (_dir, path) = temp_file("sheet.kicad_sch", crowded);
+        let (_dir, path) = obstacles_with(&taken);
         let body = connect(&path, "R11.2", "R12.1", true).await;
         assert_eq!(body["is_error"], false, "{taken}: {body}");
         assert_ne!(body["path"], json!(AROUND_BOTH_ELBOWS), "{taken}");
@@ -263,21 +260,22 @@ fn detours_are_bounded_and_every_leg_has_length() {
     assert_eq!(super::detour_paths(from, (101.6, 152.4)).len(), 64);
 }
 
+fn obstacles_with(items: &str) -> (tempfile::TempDir, PathBuf) {
+    let source = fixture(OBSTACLES);
+    let (before, after) = source.split_at(source.find("(symbol\n\t\t(lib_id").unwrap());
+    temp_file("sheet.kicad_sch", format!("{before}{items}\n{after}"))
+}
+
 #[tokio::test]
 async fn a_detour_leaves_a_nearby_t_of_other_wires_alone() {
     // Two wires of their own form a T with no dot 0.005 mm off the first lane.
     let (t, far) = ((108.0, 55.885), (108.0, 50.8));
-    let source = fixture(OBSTACLES);
-    let at = source.find("(symbol\n\t\t(lib_id").unwrap();
     let wire = copperpour_sexp::schematic::format_wire;
     let (rail, stub) = (wire(104.14, t.1, 111.76, t.1), wire(far.0, far.1, t.0, t.1));
-    let (_dir, path) = temp_file(
-        "sheet.kicad_sch",
-        format!("{}{rail}\n{stub}\n{}", &source[..at], &source[at..]),
-    );
+    let (_dir, path) = obstacles_with(&format!("{rail}\n{stub}"));
     let body = connect(&path, "R11.2", "R12.1", true).await;
     assert_eq!(body["is_error"], false, "{body}");
-    assert_ne!(body["path"], json!(AROUND_BOTH_ELBOWS), "{body}");
+    assert_eq!(body["path"], json!(AROUND_BOTH_ELBOWS), "{body}");
     assert_eq!(body["junctions_added"], json!([]), "{body}");
     assert!(joined(&path, AROUND_BOTH_ELBOWS[0], AROUND_BOTH_ELBOWS[3]));
     assert!(!joined(&path, (104.14, t.1), far));
@@ -293,4 +291,49 @@ async fn a_batch_with_every_pair_blocked_is_refused_with_the_hint() {
     assert_eq!(body["error"]["reasons"].as_array().unwrap().len(), 1);
     assert!(body["hint"].as_str().unwrap().contains("detour: true"));
     assert_eq!(std::fs::read(&path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn a_detour_keeps_off_a_wire_end_or_pin_just_inside_its_corner() {
+    // KiCad 11 joins either to the lane with no dot; KiCad 10 does not.
+    let inside = (101.605, 55.88);
+    let end = copperpour_sexp::schematic::format_wire(inside.0, 60.96, inside.0, inside.1);
+    let source = fixture(OBSTACLES);
+    let start = source.find("(symbol\n\t\t(lib_id").unwrap();
+    let len = source[start..].find("\n\t)").unwrap() + 3;
+    let symbol = &source[start..start + len];
+    let mut lines: Vec<_> = symbol.lines().collect();
+    let moved = format!("\t\t(at {} {} 0)", inside.0, inside.1 + 3.81);
+    assert!(lines[2].starts_with("\t\t(at "), "{symbol}");
+    lines[2] = &moved;
+    let pin = lines.join("\n").replace("\"R54\"", "\"R99\"");
+    // KiCad cuts 0.5 degrees to 0, so this pin is at the same point.
+    let turned = pin.replace(&moved, &moved.replace(" 0)", " 0.5)"));
+    assert_ne!(turned, pin);
+    for item in [end, pin, turned] {
+        let (_dir, path) = obstacles_with(&item);
+        let body = connect(&path, "R11.2", "R12.1", true).await;
+        assert_eq!(body["is_error"], false, "{body}");
+        assert_ne!(body["path"], json!(AROUND_BOTH_ELBOWS), "{item}: {body}");
+        let on_route = |leg: &Value| {
+            let (x, y) = (leg["x1"].as_f64().unwrap(), leg["x2"].as_f64().unwrap());
+            leg["y1"] == leg["y2"]
+                && leg["y1"] == inside.1
+                && x.min(y) < inside.0
+                && inside.0 < x.max(y)
+        };
+        assert!(
+            !body["wires"].as_array().unwrap().iter().any(on_route),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_detour_may_pass_a_label_of_its_own_net() {
+    // A label joins the wire it lies on in KiCad 10 and 11, with no dot.
+    let label = |y: f64| format!("(label \"SIG\" (at 101.6 {y} 0) (uuid \"{y}\"))");
+    let (_dir, path) = obstacles_with(&format!("{}\n{}", label(54.61), label(55.245)));
+    let body = connect(&path, "R11.2", "R12.1", true).await;
+    assert_eq!(body["path"], json!(AROUND_BOTH_ELBOWS), "{body}");
 }
