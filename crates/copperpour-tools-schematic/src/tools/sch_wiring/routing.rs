@@ -1,17 +1,18 @@
 //! Wire routing between pins and points, with obstacle/overlap guards.
 
-use super::common::saved_wire_point;
+use super::common::{insert_before_close, saved_wire_point};
 use super::pin_contact::can_confirm_pin_contact;
 use super::pin_contact::contact_references_agree;
 use super::pin_contact::kicad_reads_symbol_angle;
 use super::pin_contact::placed_pin_definition;
 use super::wires::Routed;
 use super::wires::insert_wire_with_exits;
-use super::wires::insert_wire_with_junctions;
+use super::wires::insert_wire_with_uuids;
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::NamedPin;
 use crate::tools::sch_connectivity::{
-    COINCIDENT_TOLERANCE as TOLERANCE, schematic_pin_endpoint, schematic_point_on_wire,
+    COINCIDENT_TOLERANCE as TOLERANCE, same_schematic_point, schematic_pin_endpoint,
+    schematic_point_on_wire,
 };
 use crate::tools::sch_layout_score::collinear_overlap;
 use copperpour_schematic_editor::types::fmt_f64;
@@ -208,17 +209,27 @@ pub(super) fn route_on_sheet(
             "cannot check what a diagonal straight route would join; align its endpoints in saved coordinates".into(),
         ])));
     }
-    let guard = if verify_saved_pins {
-        RouteGuard::for_saved_pins(before, from, to)
-    } else {
-        RouteGuard::new(before, from, &[to])
+    let guard_for = |sheet: &copperpour_sexp::SexpNode| {
+        if verify_saved_pins {
+            RouteGuard::for_saved_pins(sheet, from, to)
+        } else {
+            RouteGuard::new(sheet, from, &[to])
+        }
     };
-    let Some(guard) = guard else {
+    let Some(mut guard) = guard_for(before) else {
         return Ok(Err(ConnectionRefusal::Unsafe(vec![format!(
             "cannot check what the route would join: {}",
             crate::tools::UNRESOLVED_PIN_GEOMETRY
         )])));
     };
+    let wires = extract_wires(before);
+    let ends = wires.iter().flat_map(Wire::ends);
+    let points: Vec<_> = guard.pins.iter().copied().chain(ends).collect();
+    guard.undotted = undotted_contacts(&points, &wires, &extract_junctions(before));
+    if !guard.undotted.is_empty() {
+        let dotted = parse_sexp(&with_dots(content, &guard.undotted))?;
+        guard.kicad_11 = guard_for(&dotted).map(Box::new);
+    }
     let (bends, prefer_vertical) = ordered_route_paths(before, from, to);
     let mut refused = Vec::new();
     for (bend, points) in bends {
@@ -242,15 +253,7 @@ pub(super) fn route_on_sheet(
         return Ok(Err(ConnectionRefusal::Blocked(refused)));
     }
     for points in clear_detours(before, start, end) {
-        let Ok(routed) = guard.draw(content, before, "detour", points)? else {
-            continue;
-        };
-        // The writer also dots a T of other wires within 0.01 mm of the route.
-        let on_route = |&dot: &(f64, f64)| {
-            let mut wires = routed.wires.iter();
-            wires.any(|wire| schematic_point_on_wire(dot, wire))
-        };
-        if routed.junctions.iter().all(on_route) {
+        if let Ok(routed) = guard.draw(content, before, "detour", points)? {
             return Ok(Ok(routed));
         }
     }
@@ -385,9 +388,35 @@ pub(crate) fn route_paths(from: (f64, f64), to: (f64, f64)) -> RoutePaths {
     }
 }
 
+/// The `points` lying inside a wire with none of `dots` on them. KiCad 11 joins
+/// a wire end or pin there; KiCad 10 and the net graph need a dot. Most sheets
+/// have none, which spares them the second check.
+fn undotted_contacts(
+    points: &[(f64, f64)],
+    wires: &[Wire],
+    dots: &[(f64, f64)],
+) -> Vec<(f64, f64)> {
+    let at_end = |at, wire: &Wire| wire.ends().iter().any(|&end| same_schematic_point(end, at));
+    let inside = |at, wire: &Wire| schematic_point_on_wire(at, wire) && !at_end(at, wire);
+    let dotted = |at| dots.iter().any(|&dot| same_schematic_point(dot, at));
+    let touches = |&at: &(f64, f64)| wires.iter().any(|w| inside(at, w)) && !dotted(at);
+    points.iter().copied().filter(touches).collect()
+}
+
+fn with_dots(content: &str, dots: &[(f64, f64)]) -> String {
+    let junction = |&(x, y): &(f64, f64)| copperpour_sexp::schematic::format_junction(x, y);
+    insert_before_close(content, &dots.iter().map(junction).collect::<String>())
+}
+
+/// Dots only points exactly on the route: a T of other wires close to it would
+/// be joined by its dot.
 pub(crate) fn draw_route(content: &str, points: &[(f64, f64)]) -> String {
     points.windows(2).fold(content.to_owned(), |c, leg| {
-        insert_wire_with_junctions(c, leg[0].0, leg[0].1, leg[1].0, leg[1].1)
+        let tree = parse_sexp(&c).ok();
+        let exits = tree.as_ref().map(crate::tools::junction_exit_points);
+        let new_uuid = copperpour_sexp::writer::new_uuid;
+        let exits = exits.unwrap_or_default();
+        insert_wire_with_uuids(c, tree.as_ref(), &exits, leg[0], leg[1], true, new_uuid)
     })
 }
 
@@ -505,6 +534,12 @@ pub(crate) struct RouteGuard {
     a: (f64, f64),
     /// What sits at each point, in sheet order, so one join is reported once.
     terminals: Vec<Terminal>,
+    /// Every symbol and sheet pin.
+    pins: Vec<(f64, f64)>,
+    /// The contacts only KiCad 11 joins, and this guard for the sheet with them
+    /// joined, when there are any.
+    undotted: Vec<(f64, f64)>,
+    kicad_11: Option<Box<RouteGuard>>,
     /// Named-pin routes use the selected pin functions to derive power drivers.
     saved_pins: Option<crate::tools::PlacedPinsByReference>,
 }
@@ -645,6 +680,10 @@ impl RouteGuard {
             push(at, "a sheet pin".into());
         }
 
+        let placed = pins.iter().flat_map(|(_, pins)| pins);
+        let mut pin_points = extract_sheet_pins(before);
+        pin_points.extend(placed.map(|(pin, t)| schematic_pin_endpoint(pin, *t)));
+
         let ends: Vec<_> = std::iter::once(from)
             .chain(also.iter().copied())
             .map(saved_wire_point)
@@ -667,6 +706,9 @@ impl RouteGuard {
             allowed,
             a: ends[0],
             terminals,
+            pins: pin_points,
+            undotted: Vec::new(),
+            kicad_11: None,
             saved_pins: saved.then_some(pins),
         }
     }
@@ -699,11 +741,17 @@ impl RouteGuard {
         }
         // A sheet can hold wires and dots after the ones the writer inserts. New
         // wires have fresh UUIDs, and no dot is written where one already was.
-        let old_wires: HashSet<_> = extract_wires(before).into_iter().map(|w| w.uuid).collect();
+        let old_wires = extract_wires(before);
+        let old_uuids: HashSet<_> = old_wires.iter().map(|w| &w.uuid).collect();
         let mut wires = extract_wires(&after);
-        wires.retain(|wire| !old_wires.contains(&wire.uuid));
-        let old_junctions = extract_junctions(before);
+        wires.retain(|wire| !old_uuids.contains(&wire.uuid));
         let mut junctions = extract_junctions(&after);
+        if let Some(reason) =
+            self.kicad_11_refusal(candidate, &routed, &old_wires, &wires, &junctions)?
+        {
+            return Ok(Err(reason));
+        }
+        let old_junctions = extract_junctions(before);
         junctions.retain(|dot| !old_junctions.contains(dot));
         Ok(Ok(Routed {
             content: routed,
@@ -711,6 +759,32 @@ impl RouteGuard {
             wires,
             junctions,
         }))
+    }
+
+    /// Why KiCad 11 would join another net on the `routed` sheet, which holds
+    /// `legs` as well as the `old` wires.
+    fn kicad_11_refusal(
+        &self,
+        candidate: &str,
+        routed: &str,
+        old: &[Wire],
+        legs: &[Wire],
+        dots: &[(f64, f64)],
+    ) -> anyhow::Result<Option<String>> {
+        let points: Vec<_> = old
+            .iter()
+            .flat_map(Wire::ends)
+            .chain(self.pins.iter().copied())
+            .collect();
+        let mut undotted = undotted_contacts(&points, legs, dots);
+        undotted.extend(&self.undotted);
+        if undotted.is_empty() {
+            return Ok(None);
+        }
+        let after = parse_sexp(&with_dots(routed, &undotted))?;
+        let guard = self.kicad_11.as_deref().unwrap_or(self);
+        let reason = guard.refusal_in(candidate, &after);
+        Ok(reason.map(|reason| format!("{reason} in KiCad 11, which needs no junction dot")))
     }
 
     /// Why the `candidate` sheet in `after` is refused, or `None` when its
@@ -787,5 +861,7 @@ mod coincident_route_tests;
 mod detour_tests;
 #[cfg(test)]
 mod diagonal_route_join_tests;
+#[cfg(test)]
+mod near_miss_tests;
 #[cfg(test)]
 mod saved_route_power_tests;
