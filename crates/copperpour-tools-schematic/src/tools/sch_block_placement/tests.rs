@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::test_support::with_unplaced_body_style;
 use crate::tools::ServerConfig;
 use copperpour_sexp::parse_sexp;
 use copperpour_sexp::schematic::{Wire, extract_junctions, format_junction, format_wire};
@@ -1725,6 +1726,17 @@ async fn opamp_preview_is_an_improvement_without_writing() {
     let next = replayed.serve(replayed.opamp()).await;
     assert_eq!(next["status"], "unchanged", "{next}");
     assert!(next["plan"].is_null(), "{next}");
+}
+
+#[tokio::test]
+async fn an_unplaced_body_style_does_not_change_the_preview() {
+    let stock = Sheet::fixture("opamp_stage");
+    let report = stock.serve(stock.opamp()).await;
+    let source = with_unplaced_body_style(&std::fs::read_to_string(&stock.path).unwrap());
+    let styled = Sheet::fixture("opamp_stage").with_tree(parse_sexp(&source).unwrap());
+    let styled = styled.serve(styled.opamp()).await;
+    assert_eq!(styled["status"], report["status"], "{styled}");
+    assert_eq!(styled["plan"]["poses"], report["plan"]["poses"]);
 }
 
 #[tokio::test]
