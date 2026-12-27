@@ -1,0 +1,31 @@
+name: Settings backup access rights (temporary)
+
+on:
+  push:
+    branches: [wip/test/settings-access]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-protoc-windows
+      - uses: Swatinem/rust-cache@v2
+      - name: Backup tests
+        run: cargo test -p copperpour --locked --bin copperpour backup
+      - name: The same without copying the access list
+        shell: pwsh
+        run: |
+          $file = "crates/copperpour/src/settings/backup.rs"
+          $source = Get-Content $file -Raw
+          $changed = $source.Replace("    copy_access(like, file.path())?;", "    let _ = (like, copy_access as fn(&Path, &Path) -> io::Result<()>);")
+          if ($changed -eq $source) { throw "nothing replaced" }
+          Set-Content $file $changed -NoNewline
+          cargo test -p copperpour --locked --bin copperpour backup
+          if ($LASTEXITCODE -eq 0) { throw "the tests pass without the code" }
+          exit 0

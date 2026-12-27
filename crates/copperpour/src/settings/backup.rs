@@ -241,9 +241,12 @@ mod tests {
         fs::write(plugin.join("settings.json"), SAVED).unwrap();
         start(&plugin, &store, "0.21.0");
 
-        fs::write(plugin.join("settings.json"), &SAVED[..12]).unwrap();
-        assert!(!start(&plugin, &store, "0.21.0"));
-        assert_eq!(settings(&plugin).as_deref(), Some(&SAVED[..12]));
+        // Cut off, and not even text, which is an error instead of a skip.
+        for damaged in [&SAVED.as_bytes()[..12], b"{\xff}"] {
+            fs::write(plugin.join("settings.json"), damaged).unwrap();
+            assert!(!sync_in(&plugin, &store, "0.21.0", false).unwrap_or(false));
+            assert_eq!(fs::read(plugin.join("settings.json")).unwrap(), damaged);
+        }
 
         fs::remove_file(plugin.join("settings.json")).unwrap();
         assert!(start(&plugin, &store, "0.21.1"));
@@ -325,9 +328,12 @@ mod tests {
         fs::write(&path, SAVED).unwrap();
         assert!(icacls(&path, &[]).len() > 1);
         let only_me = format!("{}:F", std::env::var("USERNAME").unwrap());
+        // SYSTEM and Administrators can have entries of their own to remove.
+        let others = ["/remove", "*S-1-5-18", "*S-1-5-32-544"];
         icacls(&path, &["/inheritance:r", "/grant:r", &only_me]);
+        icacls(&path, &others);
         let tightened = icacls(&path, &[]);
-        assert_eq!(tightened.len(), 1);
+        assert_eq!(tightened.len(), 1, "{tightened:?}");
 
         start(&plugin, &store, "0.21.0");
         let copy = store.join(file_name(&plugin.canonicalize().unwrap()));
