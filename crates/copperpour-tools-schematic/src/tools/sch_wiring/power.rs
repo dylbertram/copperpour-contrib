@@ -15,8 +15,9 @@ use copperpour_sexp::{
     geometry::round6,
     parser::parse_sexp,
     schematic::{
-        Wire, extract_symbol_instances, extract_wires, find_lib_symbol, find_t_junctions, parse_at,
-        pin_endpoint, symbol_geometry_for_instance, wire_end_needs_junction,
+        Wire, extract_lib_pins_for_unit_and_body_style, extract_symbol_instances, extract_wires,
+        find_lib_symbol, find_t_junctions, parse_at, pin_endpoint, symbol_geometry_for_instance,
+        wire_end_needs_junction,
     },
     text_bounds::{LabelRatios, text_extents},
     writer::read_consistent,
@@ -299,7 +300,8 @@ pub(super) fn resolve_power_pin(
 }
 
 /// The single pin of the power symbol `lib_id` as embedded in `sch`, or `None`
-/// when the definition is missing or has other than one pin.
+/// when the definition is missing or has other than one pin. A new symbol is
+/// placed in unit 1 and body style 1.
 pub(super) fn power_symbol_pin(
     sch: &cse::Schematic,
     lib_id: &str,
@@ -307,7 +309,7 @@ pub(super) fn power_symbol_pin(
     let embedded = cse::library::embedded_lib_symbol(sch, lib_id)?;
     // Pin parsing lives in copperpour-sexp, which has its own node type.
     let node = parse_sexp(&cse::sexp::writer::write(embedded)).ok()?;
-    match copperpour_sexp::schematic::extract_lib_pins_for_unit(&node, 1).as_slice() {
+    match extract_lib_pins_for_unit_and_body_style(&node, 1, 1).as_slice() {
         [pin] => Some(pin.clone()),
         _ => None,
     }
@@ -436,8 +438,12 @@ fn power_lib_id(
                 && find_lib_symbol(&lib_symbols, instance).is_some_and(|symbol| {
                     symbol.find("power").is_some()
                         && matches!(
-                            copperpour_sexp::schematic::extract_lib_pins_for_unit(symbol, 1)
-                                .as_slice(),
+                            extract_lib_pins_for_unit_and_body_style(
+                                symbol,
+                                1,
+                                instance.body_style
+                            )
+                            .as_slice(),
                             [pin] if pin.electrical_type == pin_role
                         )
                 })
