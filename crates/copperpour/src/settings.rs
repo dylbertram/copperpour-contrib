@@ -1,6 +1,9 @@
+#[cfg(feature = "jlcpcb")]
+mod catalog;
 pub(crate) mod client_setup;
 mod detected;
 
+use crate::config::{Config, ConfigLoadError};
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
@@ -14,7 +17,7 @@ use axum::{
 };
 use copperpour_sexp::writer::{new_uuid, write_atomic_if_unchanged, write_new_atomic_verified};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Map, Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -54,6 +57,8 @@ struct Session {
     token: String,
     clients: Arc<Mutex<ClientState>>,
     closed: watch::Sender<bool>,
+    #[cfg(feature = "jlcpcb")]
+    catalog: Arc<catalog::Download>,
 }
 
 struct ClientGuard {
@@ -136,7 +141,11 @@ pub async fn run(args: &[String]) -> Result<()> {
         token: new_uuid(),
         clients: Arc::new(Mutex::new(ClientState::default())),
         closed: closed.clone(),
+        #[cfg(feature = "jlcpcb")]
+        catalog: Arc::default(),
     };
+    #[cfg(feature = "jlcpcb")]
+    let catalog = session.catalog.clone();
     let url = format!("http://{}/#{}", session.host, session.token);
     if no_browser {
         // The user explicitly requested the session URL for manual opening.
@@ -167,6 +176,9 @@ pub async fn run(args: &[String]) -> Result<()> {
             result
         }
     };
+    // The page that showed the download is gone. What it left is removed before this returns.
+    #[cfg(feature = "jlcpcb")]
+    catalog.stop();
     match result {
         Ok(result) => result?,
         Err(_) => eprintln!("Copperpour Settings session expired."),
@@ -216,7 +228,15 @@ async fn open_browser(url: &str) -> Result<()> {
 }
 
 fn router(session: Session) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "jlcpcb")]
+    let router = router
+        .route("/catalog", get(catalog::progress).delete(catalog::remove))
+        .route(
+            "/catalog/download",
+            post(catalog::start).delete(catalog::cancel),
+        );
+    router
         .route(
             "/",
             get(|| async {
@@ -248,6 +268,8 @@ fn router(session: Session) -> Router {
         .route("/detected", get(detected))
         .route("/client-setup", get(client_setup_status))
         .route("/client-setup/{client}/mcp", post(install_client_mcp))
+        .route("/client-setup/{client}/reconnect", post(reconnect_client))
+        .route("/client-setup/{client}/disconnect", post(disconnect_client))
         .route(
             "/client-setup/{client}/guidance",
             post(update_client_guidance),
@@ -320,11 +342,65 @@ fn read(path: &Path) -> SettingsResult<Option<String>> {
 }
 
 /// The saved settings as a server would read them, or the defaults without a file.
-fn load_config(path: &Path) -> Result<crate::config::Config> {
-    if path.exists() {
-        Ok(crate::config::Config::load_from(path)?)
-    } else {
-        Ok(crate::config::Config::default())
+fn load_config(path: &Path) -> SettingsResult<Config> {
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    Config::load_from(path).map_err(|error| match wrong_settings(path, &error) {
+        Some(wrong) => (StatusCode::UNPROCESSABLE_ENTITY, wrong),
+        None => file_error(error),
+    })
+}
+
+/// Which settings Copperpour cannot use, what they must be, and what to do.
+/// Never their values, which `error` can contain and which may be secret.
+fn wrong_settings(path: &Path, error: &ConfigLoadError) -> Option<String> {
+    let settings: Map<String, Value> =
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let defaults = json!(Config::default());
+    let fits = |settings: Value| serde_json::from_value::<Config>(settings).is_ok();
+    let mut wrong = Vec::new();
+    for (name, value) in &settings {
+        if fits(json!({ name: value })) {
+            continue;
+        }
+        let before = wrong.len();
+        for (part, value) in value.as_object().into_iter().flatten() {
+            if !fits(json!({ name: { part: value } })) {
+                let must_be = must_be(part, &defaults[name][part]);
+                wrong.push(format!("{name}.{part} must be {must_be}"));
+            }
+        }
+        if wrong.len() == before {
+            wrong.push(format!("{name} must be {}", must_be(name, &defaults[name])));
+        }
+    }
+    if wrong.is_empty() {
+        wrong.push(match error {
+            ConfigLoadError::InvalidSetting { .. } => {
+                "startup_tools contains a name that is not a tool or toolset".to_owned()
+            }
+            ConfigLoadError::MalformedJson { .. } => {
+                "The file lists a setting more than once".to_owned()
+            }
+            _ => return None,
+        });
+    }
+    Some(format!(
+        "{}. Edit {}, then reload this page.",
+        wrong.join("; "),
+        path.display()
+    ))
+}
+
+fn must_be(name: &str, default: &Value) -> &'static str {
+    match (name, default) {
+        ("transport", _) => "\"stdio\", \"http\", or \"both\"",
+        ("startup_tools", _) => "a list of tool or toolset names",
+        (_, Value::Bool(_)) => "true or false",
+        (_, Value::Number(_)) => "a whole number",
+        (_, Value::Object(_)) => "a group of settings in braces",
+        _ => "text in quotes",
     }
 }
 
@@ -490,9 +566,7 @@ fn save_changes(path: &Path, changes: Changes) -> SettingsResult<Snapshot> {
 }
 
 async fn detected(State(session): State<Session>) -> SettingsResult<Json<Value>> {
-    detected::detect(&session.path)
-        .map(Json)
-        .map_err(file_error)
+    detected::detect(&session.path).await.map(Json)
 }
 
 async fn client_setup_status() -> SettingsResult<Json<client_setup::SetupStatus>> {
@@ -502,22 +576,34 @@ async fn client_setup_status() -> SettingsResult<Json<client_setup::SetupStatus>
         .map(Json)
 }
 
-async fn install_client_mcp(
-    RoutePath(client): RoutePath<client_setup::SetupClient>,
+type ClientAction = fn(client_setup::SetupClient) -> SettingsResult<&'static str>;
+
+async fn change_client(
+    client: client_setup::SetupClient,
+    action: ClientAction,
 ) -> SettingsResult<Json<&'static str>> {
-    tokio::task::spawn_blocking(move || client_setup::register(client))
+    tokio::task::spawn_blocking(move || action(client))
         .await
         .map_err(file_error)?
         .map(Json)
 }
 
-async fn update_client_guidance(
-    RoutePath(client): RoutePath<client_setup::SetupClient>,
-) -> SettingsResult<Json<&'static str>> {
-    tokio::task::spawn_blocking(move || client_setup::update_guidance(client))
-        .await
-        .map_err(file_error)?
-        .map(Json)
+type ClientPath = RoutePath<client_setup::SetupClient>;
+
+async fn install_client_mcp(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::register).await
+}
+
+async fn reconnect_client(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::reconnect).await
+}
+
+async fn disconnect_client(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::disconnect).await
+}
+
+async fn update_client_guidance(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::update_guidance).await
 }
 
 async fn check_update() -> SettingsResult<Json<crate::update_check::Report>> {
