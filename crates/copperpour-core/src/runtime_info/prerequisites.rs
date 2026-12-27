@@ -215,6 +215,20 @@ async fn assess(
     }
 }
 
+/// The startup checks of a server with these settings, for a caller that runs no
+/// server: whether `kicad-cli` and the running KiCad answer. Both are bounded.
+pub async fn check_settings(kicad_cli: &str, endpoint: IpcEndpoint) -> Value {
+    let (cli, ipc) = tokio::join!(cli_health(kicad_cli), ipc_health(endpoint));
+    json!({
+        "kicad_cli": cli.health,
+        "ipc": {
+            "status": ipc.status,
+            "reason": ipc.reason,
+            "version": ipc.version,
+        },
+    })
+}
+
 struct CliAssessment {
     health: Value,
     legacy: Value,
