@@ -1,0 +1,102 @@
+name: Settings after a failed KiCad update (temporary)
+
+on:
+  push:
+    branches: [wip/test/settings-backup]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build two versions
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-protoc-windows
+      - uses: Swatinem/rust-cache@v2
+      - name: Backup tests
+        shell: pwsh
+        run: cargo test -p copperpour --locked --bin copperpour --test settings_backup
+      - name: Build and package
+        shell: pwsh
+        run: |
+          foreach ($version in "0.21.1", "0.21.2") {
+            foreach ($file in "Cargo.toml", "Cargo.lock") {
+              (Get-Content $file -Raw).Replace('version = "0.21.1"', "version = `"$version`"") | Set-Content $file -NoNewline
+            }
+            cargo build -p copperpour --bin copperpour
+            if ($LASTEXITCODE) { throw "build failed" }
+            ./target/debug/copperpour.exe --version
+            ./packaging/build-pcm.ps1 -Version $version -BinaryPath target/debug/copperpour.exe -OutDir dist
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist
+  update:
+    name: ${{ matrix.target.name }}, ${{ matrix.target.case }}, from ${{ matrix.target.from }}, ${{ matrix.target.round }}
+    needs: build
+    runs-on: ${{ matrix.target.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: server2025-kicad10, os: windows-2025, kicad: stable/download/kicad-10.0.9-x86_64.exe, case: sdk, from: branch, round: 1 }
+          - { name: server2025-kicad10, os: windows-2025, kicad: stable/download/kicad-10.0.9-x86_64.exe, case: sdk, from: branch, round: 2 }
+          - { name: server2025-kicad10, os: windows-2025, kicad: stable/download/kicad-10.0.9-x86_64.exe, case: sdk-editor, from: branch, round: 1 }
+          - { name: server2025-kicad10, os: windows-2025, kicad: stable/download/kicad-10.0.9-x86_64.exe, case: sdk, from: published, round: 1 }
+          - { name: server2025-kicad11, os: windows-2025, kicad: stable/download/kicad-11.0.0-rc1-x86_64.exe, case: sdk, from: branch, round: 1 }
+          - { name: win11arm-kicad10, os: windows-11-arm, kicad: stable/download/kicad-10.0.9-arm64.exe, case: sdk, from: branch, round: 1 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/settings-backup
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+      - name: Install KiCad
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $installer = "$env:RUNNER_TEMP\kicad.exe"
+          Invoke-WebRequest "https://downloads.kicad.org/kicad/windows/explore/${{ matrix.target.kicad }}" -OutFile $installer -MaximumRetryCount 3
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'KiCad Services Corporation') {
+            throw "Unexpected installer signature: $($signature.Status) $($signature.SignerCertificate.Subject)"
+          }
+          $process = Start-Process $installer -ArgumentList '/S', '/allusers' -Wait -PassThru
+          if ($process.ExitCode -notin 0, 1641, 3010) { throw "installer exit code $($process.ExitCode)" }
+      - name: Place the version that is installed first
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\packages"
+          $name = "copperpour-pcm-v0.21.1-windows.zip"
+          New-Item -ItemType Directory "$dir\branch", "$dir\published" | Out-Null
+          Move-Item "$dir\$name" "$dir\branch"
+          Invoke-WebRequest "https://github.com/Copperpour/Copperpour/releases/download/v0.21.1/$name" -OutFile "$dir\published\$name" -MaximumRetryCount 3
+          if ((Get-FileHash "$dir\published\$name" -Algorithm SHA256).Hash -ne "571fe3182e9298252da3e38c603013caa3d70cbedf9fde203b615c16c7e75c23") { throw "SHA-256 mismatch" }
+          python -m pip install --quiet pywinauto psutil pillow pywin32 opencv-python-headless "mcp<2"
+      - name: Skip the browser's welcome page
+        shell: pwsh
+        run: |
+          New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Force | Out-Null
+          Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' HideFirstRunExperience 1 -Type DWord
+      - name: Run the case
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python -u .github/settings-backup/pcm.py ${{ matrix.target.case }} ${{ matrix.target.from }} "$env:RUNNER_TEMP\result"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.target.name }}-${{ matrix.target.case }}-${{ matrix.target.from }}-${{ matrix.target.round }}
+          path: ${{ runner.temp }}/result
