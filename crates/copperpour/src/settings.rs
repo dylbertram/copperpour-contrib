@@ -1,3 +1,4 @@
+pub(crate) mod backup;
 pub(crate) mod client_setup;
 
 use anyhow::{Context, Result, bail};
@@ -53,6 +54,7 @@ struct Session {
     token: String,
     clients: Arc<Mutex<ClientState>>,
     closed: watch::Sender<bool>,
+    restored: bool,
 }
 
 struct ClientGuard {
@@ -96,6 +98,8 @@ struct Snapshot {
     fields: Fields,
     revision: String,
     path: String,
+    /// The backup brought these settings back since Settings was last opened.
+    restored: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +127,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
     }
 
+    let restored = path.is_none() && sync_backup(true);
     let path = std::path::absolute(path.unwrap_or_else(default_path))?;
     if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
         bail!("The settings page edits JSON files. Specify a .json path with --config.");
@@ -135,6 +140,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         token: new_uuid(),
         clients: Arc::new(Mutex::new(ClientState::default())),
         closed: closed.clone(),
+        restored,
     };
     let url = format!("http://{}/#{}", session.host, session.token);
     if no_browser {
@@ -171,6 +177,14 @@ pub async fn run(args: &[String]) -> Result<()> {
         Err(_) => eprintln!("Copperpour Settings session expired."),
     }
     Ok(())
+}
+
+/// A failed backup never stops Settings from opening or saving.
+fn sync_backup(for_settings: bool) -> bool {
+    backup::sync(for_settings).unwrap_or_else(|error| {
+        eprintln!("Copperpour settings backup: {error:#}");
+        false
+    })
 }
 
 fn default_path() -> PathBuf {
@@ -376,6 +390,7 @@ fn snapshot(path: &Path, source: Option<&str>) -> SettingsResult<Snapshot> {
         fields,
         revision: revision(source),
         path: path.display().to_string(),
+        restored: false,
     })
 }
 
@@ -425,7 +440,9 @@ fn patch(mut settings: Settings, fields: Fields) -> SettingsResult<Settings> {
 
 async fn load(State(session): State<Session>) -> SettingsResult<Json<Snapshot>> {
     let source = read(&session.path)?;
-    snapshot(&session.path, source.as_deref()).map(Json)
+    let mut snapshot = snapshot(&session.path, source.as_deref())?;
+    snapshot.restored = session.restored;
+    Ok(Json(snapshot))
 }
 
 async fn save(
@@ -463,7 +480,10 @@ fn save_changes(path: &Path, changes: Changes) -> SettingsResult<Snapshot> {
         None => write_new_atomic_verified(path, &content),
     };
     match saved {
-        Ok(()) => snapshot(path, Some(&content)),
+        Ok(()) => {
+            sync_backup(false);
+            snapshot(path, Some(&content))
+        }
         Err(SexpError::Conflict { .. }) => Err(conflict()),
         Err(SexpError::Io(error)) if error.kind() == ErrorKind::AlreadyExists => Err(conflict()),
         Err(SexpError::ReadbackMismatch { .. }) => Err(file_error(
