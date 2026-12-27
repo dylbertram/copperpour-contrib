@@ -1,3 +1,5 @@
+#[cfg(feature = "jlcpcb")]
+mod catalog;
 pub(crate) mod client_setup;
 mod detected;
 
@@ -54,6 +56,8 @@ struct Session {
     token: String,
     clients: Arc<Mutex<ClientState>>,
     closed: watch::Sender<bool>,
+    #[cfg(feature = "jlcpcb")]
+    catalog: Arc<catalog::Download>,
 }
 
 struct ClientGuard {
@@ -136,7 +140,11 @@ pub async fn run(args: &[String]) -> Result<()> {
         token: new_uuid(),
         clients: Arc::new(Mutex::new(ClientState::default())),
         closed: closed.clone(),
+        #[cfg(feature = "jlcpcb")]
+        catalog: Arc::default(),
     };
+    #[cfg(feature = "jlcpcb")]
+    let catalog = session.catalog.clone();
     let url = format!("http://{}/#{}", session.host, session.token);
     if no_browser {
         // The user explicitly requested the session URL for manual opening.
@@ -167,6 +175,9 @@ pub async fn run(args: &[String]) -> Result<()> {
             result
         }
     };
+    // The page that showed the download is gone. What it left is removed before this returns.
+    #[cfg(feature = "jlcpcb")]
+    catalog.stop();
     match result {
         Ok(result) => result?,
         Err(_) => eprintln!("Copperpour Settings session expired."),
@@ -216,7 +227,15 @@ async fn open_browser(url: &str) -> Result<()> {
 }
 
 fn router(session: Session) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "jlcpcb")]
+    let router = router
+        .route("/catalog", get(catalog::progress).delete(catalog::remove))
+        .route(
+            "/catalog/download",
+            post(catalog::start).delete(catalog::cancel),
+        );
+    router
         .route(
             "/",
             get(|| async {
@@ -248,6 +267,8 @@ fn router(session: Session) -> Router {
         .route("/detected", get(detected))
         .route("/client-setup", get(client_setup_status))
         .route("/client-setup/{client}/mcp", post(install_client_mcp))
+        .route("/client-setup/{client}/reconnect", post(reconnect_client))
+        .route("/client-setup/{client}/disconnect", post(disconnect_client))
         .route(
             "/client-setup/{client}/guidance",
             post(update_client_guidance),
@@ -491,6 +512,7 @@ fn save_changes(path: &Path, changes: Changes) -> SettingsResult<Snapshot> {
 
 async fn detected(State(session): State<Session>) -> SettingsResult<Json<Value>> {
     detected::detect(&session.path)
+        .await
         .map(Json)
         .map_err(file_error)
 }
@@ -502,22 +524,34 @@ async fn client_setup_status() -> SettingsResult<Json<client_setup::SetupStatus>
         .map(Json)
 }
 
-async fn install_client_mcp(
-    RoutePath(client): RoutePath<client_setup::SetupClient>,
+type ClientAction = fn(client_setup::SetupClient) -> SettingsResult<&'static str>;
+
+async fn change_client(
+    client: client_setup::SetupClient,
+    action: ClientAction,
 ) -> SettingsResult<Json<&'static str>> {
-    tokio::task::spawn_blocking(move || client_setup::register(client))
+    tokio::task::spawn_blocking(move || action(client))
         .await
         .map_err(file_error)?
         .map(Json)
 }
 
-async fn update_client_guidance(
-    RoutePath(client): RoutePath<client_setup::SetupClient>,
-) -> SettingsResult<Json<&'static str>> {
-    tokio::task::spawn_blocking(move || client_setup::update_guidance(client))
-        .await
-        .map_err(file_error)?
-        .map(Json)
+type ClientPath = RoutePath<client_setup::SetupClient>;
+
+async fn install_client_mcp(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::register).await
+}
+
+async fn reconnect_client(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::reconnect).await
+}
+
+async fn disconnect_client(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::disconnect).await
+}
+
+async fn update_client_guidance(client: ClientPath) -> SettingsResult<Json<&'static str>> {
+    change_client(client.0, client_setup::update_guidance).await
 }
 
 async fn check_update() -> SettingsResult<Json<crate::update_check::Report>> {

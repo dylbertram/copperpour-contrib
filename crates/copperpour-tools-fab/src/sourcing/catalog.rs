@@ -9,6 +9,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::AsyncWriteExt;
 
 pub const JLCPCB_FEED_BASE_URL: &str = "https://bouni.github.io/kicad-jlcpcb-tools";
@@ -146,11 +147,88 @@ pub fn parse_jlcpcb_chunk_count(value: &str) -> anyhow::Result<usize> {
     Ok(chunk_count)
 }
 
-pub async fn download_jlcpcb_archive(
+/// Follows and stops an [`install_jlcpcb_catalog`] from another task.
+#[derive(Default)]
+pub struct CatalogInstall {
+    pub downloaded_bytes: AtomicU64,
+    /// The download is complete, and the catalog is being built from it.
+    pub preparing: AtomicBool,
+    /// Set this to stop. Work that has started ends at its next step.
+    pub canceled: AtomicBool,
+}
+
+impl CatalogInstall {
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.canceled.load(Ordering::Relaxed), "Canceled.");
+        Ok(())
+    }
+}
+
+pub struct InstalledCatalog {
+    pub chunk_count: usize,
+    pub downloaded_bytes: u64,
+    pub part_count: u64,
+    pub size_bytes: u64,
+}
+
+/// Download the feed and put the catalog at `db_path`, replacing an earlier one
+/// only when the new one is complete. Works in a temporary folder beside it.
+pub async fn install_jlcpcb_catalog(
+    db_path: &Path,
+    install: std::sync::Arc<CatalogInstall>,
+) -> anyhow::Result<InstalledCatalog> {
+    install_from_feed(JLCPCB_FEED_BASE_URL, db_path, install).await
+}
+
+async fn install_from_feed(
+    feed: &str,
+    db_path: &Path,
+    install: std::sync::Arc<CatalogInstall>,
+) -> anyhow::Result<InstalledCatalog> {
+    if let Some(parent) = db_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let db_parent = copperpour_sexp::writer::parent_directory(db_path);
+    let work_dir = tempfile::Builder::new()
+        .prefix("copperpour-jlcpcb-")
+        .tempdir_in(db_parent)?;
+    let archive_path = work_dir.path().join(JLCPCB_FEED_ARCHIVE);
+
+    let (chunk_count, downloaded_bytes) =
+        download_jlcpcb_archive(&client, feed, &archive_path, &install).await?;
+    install.preparing.store(true, Ordering::Relaxed);
+    let db_path = db_path.to_path_buf();
+    // The folder goes along, so that it outlives a caller that stops waiting.
+    tokio::task::spawn_blocking(move || {
+        let upstream_path = work_dir.path().join("upstream.db");
+        let staged_path = work_dir.path().join("copperpour.db");
+        install.check()?;
+        extract_jlcpcb_database(&archive_path, &upstream_path)?;
+        install.check()?;
+        let part_count = build_copperpour_jlcpcb_database(&upstream_path, &staged_path)?;
+        install.check()?;
+        let size_bytes = std::fs::metadata(&staged_path)?.len();
+        replace_jlcpcb_database(&staged_path, &db_path, &work_dir.path().join("previous.db"))?;
+        Ok(InstalledCatalog {
+            chunk_count,
+            downloaded_bytes,
+            part_count,
+            size_bytes,
+        })
+    })
+    .await?
+}
+
+async fn download_jlcpcb_archive(
     client: &reqwest::Client,
+    feed: &str,
     archive_path: &Path,
+    install: &CatalogInstall,
 ) -> anyhow::Result<(usize, u64)> {
-    let sentinel_url = format!("{JLCPCB_FEED_BASE_URL}/{JLCPCB_FEED_SENTINEL}");
+    let sentinel_url = format!("{feed}/{JLCPCB_FEED_SENTINEL}");
     let sentinel_response = get_with_backoff(client, &sentinel_url).await?;
     if !sentinel_response.status().is_success() {
         anyhow::bail!(
@@ -163,7 +241,7 @@ pub async fn download_jlcpcb_archive(
     let mut archive = tokio::fs::File::create(archive_path).await?;
     let mut downloaded_bytes = 0u64;
     for chunk_number in 1..=chunk_count {
-        let chunk_url = format!("{JLCPCB_FEED_BASE_URL}/{JLCPCB_FEED_ARCHIVE}.{chunk_number:03}");
+        let chunk_url = format!("{feed}/{JLCPCB_FEED_ARCHIVE}.{chunk_number:03}");
         let mut response = get_with_backoff(client, &chunk_url).await?;
         if !response.status().is_success() {
             anyhow::bail!(
@@ -173,6 +251,7 @@ pub async fn download_jlcpcb_archive(
         }
 
         while let Some(bytes) = response.chunk().await? {
+            install.check()?;
             downloaded_bytes = downloaded_bytes
                 .checked_add(bytes.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("JLCPCB archive size overflow"))?;
@@ -183,6 +262,9 @@ pub async fn download_jlcpcb_archive(
                 );
             }
             archive.write_all(&bytes).await?;
+            install
+                .downloaded_bytes
+                .store(downloaded_bytes, Ordering::Relaxed);
         }
     }
     archive.sync_all().await?;
@@ -1076,6 +1158,84 @@ mod jlcpcb_database_tests {
              );",
         )
         .expect("seed upstream database");
+    }
+
+    /// A feed on this computer with the archive in two parts.
+    fn serve_feed(archive: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let feed = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut head = String::new();
+                let mut reader = std::io::BufReader::new(&socket);
+                while !head.ends_with("\r\n\r\n") {
+                    if std::io::BufRead::read_line(&mut reader, &mut head).unwrap() == 0 {
+                        break;
+                    }
+                }
+                let (first, second) = archive.split_at(archive.len() / 2);
+                let body = match head.split(' ').nth(1).unwrap() {
+                    path if path.ends_with(".001") => first,
+                    path if path.ends_with(".002") => second,
+                    path => {
+                        assert_eq!(path, format!("/{JLCPCB_FEED_SENTINEL}"));
+                        b"2"
+                    }
+                };
+                let length = body.len();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(body);
+            }
+        });
+        feed
+    }
+
+    #[tokio::test]
+    async fn installs_a_complete_catalog_and_otherwise_keeps_the_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("upstream.db");
+        seed_upstream_database(&upstream);
+        let mut archive = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        archive
+            .start_file("parts.db", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive
+            .write_all(&std::fs::read(&upstream).unwrap())
+            .unwrap();
+        let archive = archive.finish().unwrap().into_inner();
+        let target = dir.path().join("new folder").join("jlcpcb.db");
+        let only_the_catalog = || {
+            let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["jlcpcb.db"]);
+        };
+
+        let install = std::sync::Arc::new(CatalogInstall::default());
+        let feed = serve_feed(archive.clone());
+        let installed = install_from_feed(&feed, &target, install.clone())
+            .await
+            .unwrap();
+        assert_eq!((installed.chunk_count, installed.part_count), (2, 1));
+        assert_eq!(installed.downloaded_bytes, archive.len() as u64);
+        let followed = install.downloaded_bytes.load(Ordering::Relaxed);
+        assert_eq!(followed, archive.len() as u64);
+        only_the_catalog();
+
+        let complete = std::fs::read(&target).unwrap();
+        install.canceled.store(true, Ordering::Relaxed);
+        for (feed, install) in [
+            (feed, install),
+            (serve_feed(b"not an archive".to_vec()), Default::default()),
+        ] {
+            assert!(install_from_feed(&feed, &target, install).await.is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), complete);
+            only_the_catalog();
+        }
     }
 
     #[test]
