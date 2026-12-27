@@ -138,7 +138,7 @@ request("GET").then(state => {
   populate(state);
   form.hidden = false;
   syncControls();
-  message("");
+  message(state.restored ? "The settings file was missing, so Copperpour restored it from its backup." : "");
 }).catch(error => message(error.message, true));
 
 const registrationStatus = {
