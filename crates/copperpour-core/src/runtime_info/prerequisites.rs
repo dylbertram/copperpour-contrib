@@ -226,7 +226,7 @@ async fn assess(
 /// may be another KiCad's.
 pub async fn check_settings(kicad_cli: &str, endpoint: IpcEndpoint) -> Value {
     let client = KiCadIpcClient::new_with_token(endpoint.address(), "");
-    let (cli, ipc) = tokio::join!(cli_health(kicad_cli, false), ipc_health(endpoint, client));
+    let (cli, ipc) = tokio::join!(cli_health(kicad_cli, true), ipc_health(endpoint, client));
     json!({
         "kicad_cli": cli.health,
         "ipc": {
