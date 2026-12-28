@@ -82,6 +82,18 @@ impl ServerHooks<ToolRouter> for CoreServerHooks {
         Ok(crate::guidance::read_resource(params)?)
     }
 
+    fn extensions(&self) -> Value {
+        serde_json::json!({ "io.modelcontextprotocol/skills": {} })
+    }
+
+    fn list_skills(&self, params: Option<&Value>) -> anyhow::Result<Value> {
+        Ok(crate::guidance::list_skills(params)?)
+    }
+
+    fn get_skill(&self, params: Option<&Value>) -> anyhow::Result<Value> {
+        Ok(crate::guidance::get_skill(params)?)
+    }
+
     fn validate_resource_list_params(&self, params: Option<&Value>) -> anyhow::Result<()> {
         Ok(crate::guidance::validate_list_params(params)?)
     }

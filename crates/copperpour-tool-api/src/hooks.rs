@@ -134,6 +134,25 @@ pub trait ServerHooks<F: ContextFlavor = Standalone>: Send + Sync {
         }))
     }
 
+    /// The MCP extensions this server declares in `server/discover`.
+    fn extensions(&self) -> Value {
+        json!({})
+    }
+
+    /// `skills/list`
+    fn list_skills(&self, _params: Option<&Value>) -> anyhow::Result<Value> {
+        Ok(json!({ "skills": [] }))
+    }
+
+    /// `skills/get`
+    fn get_skill(&self, _params: Option<&Value>) -> anyhow::Result<Value> {
+        Err(anyhow::Error::new(ResourceRequestError {
+            code: -32602,
+            message: "Unknown skill".to_string(),
+            data: None,
+        }))
+    }
+
     /// `resources/templates/list` parameter validation
     fn validate_resource_list_params(&self, _params: Option<&Value>) -> anyhow::Result<()> {
         Ok(())

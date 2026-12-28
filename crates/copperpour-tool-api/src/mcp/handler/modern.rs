@@ -162,7 +162,11 @@ impl<F: ContextFlavor> McpHandler<F> {
                 let notice = self.connection_notice();
                 Ok(cacheable(json!({
                     "supportedVersions": supported_versions(),
-                    "capabilities": { "tools": { "listChanged": false }, "resources": {} },
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": {},
+                        "extensions": self.hooks.extensions(),
+                    },
                     "instructions": self.hooks.modern_instructions(notice.as_deref()),
                 })))
             }
@@ -175,6 +179,8 @@ impl<F: ContextFlavor> McpHandler<F> {
             "tools/call" => self.call_modern_tool(params).await,
             "resources/list" => hook_result(self.hooks.list_resources(params.as_ref())),
             "resources/read" => hook_result(self.hooks.read_resource(params.as_ref())),
+            "skills/list" => hook_result(self.hooks.list_skills(params.as_ref())),
+            "skills/get" => hook_result(self.hooks.get_skill(params.as_ref())),
             "resources/templates/list" => hook_result(
                 self.hooks
                     .validate_resource_list_params(params.as_ref())
