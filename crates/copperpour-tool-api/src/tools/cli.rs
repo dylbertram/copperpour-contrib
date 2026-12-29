@@ -22,6 +22,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 pub mod api_server;
+pub mod downgrade;
 
 const LOG_TARGET: &str = "copperpour_core::tools::cli";
 
