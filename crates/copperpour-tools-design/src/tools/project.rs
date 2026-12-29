@@ -1,6 +1,7 @@
 //! `project` toolset — create, open, save, and snapshot KiCAD projects.
 //!
-//! Tools: create_project, open_project, save_project, get_project_info, snapshot_project
+//! Tools: create_project, import_design, open_project, save_project, get_project_info,
+//! snapshot_project
 //!
 //! KiCAD interface:
 //!   - create_project   → file system (template)
@@ -43,6 +44,36 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
                 "required": ["path", "name"]
             }),
             |args, ctx| async move { handle_create_project(args, ctx).await }
+        ),
+        tool!(
+            "import_design",
+            "Import a board, a schematic or both from another EDA program (Eagle, Altium, PADS, \
+             CADSTAR, P-CAD and others; KiCad detects the format) as a new KiCad project. \
+             Writes only to output_dir, which must not exist yet, and names the project after \
+             it. Returns the files and KiCad's import reports. Text and graphics on \
+             a source layer whose kicad_layer is UNDEFINED or empty in the board report's \
+             layer_mapping were left out. The result needs review: run ERC and DRC next. A schematic needs KiCad \
+             11 (unsupported_capability on KiCad 10). On KiCad 10 a board comes without a \
+             project file, and its report names no skipped items.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board_file": {
+                        "type": "string",
+                        "description": "Board file to import. Pass board_file, schematic_file or both"
+                    },
+                    "schematic_file": {
+                        "type": "string",
+                        "description": "Schematic file to import; KiCad 11 only"
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "New folder for the project, in an existing folder"
+                    }
+                },
+                "required": ["output_dir"]
+            }),
+            |args, ctx| async move { super::import_design::handle_import_design(args, ctx).await }
         ),
         tool!(
             "open_project",

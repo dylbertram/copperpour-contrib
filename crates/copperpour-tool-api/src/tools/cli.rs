@@ -22,6 +22,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 pub mod api_server;
+pub mod import;
 
 const LOG_TARGET: &str = "copperpour_core::tools::cli";
 
@@ -489,8 +490,9 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     // A timed-out call drops the child: kill it then, or kicad-cli keeps running, on every
     // core for a DRC, for a result nobody reads.
     cmd.kill_on_drop(true);
-    // Any other command may need the user's settings, such as the library tables.
-    let _settings = (args == ["version"])
+    // Any other command may need the user's settings, such as the library tables. An import
+    // needs none, and KiCad writes its settings files there.
+    let _settings = matches!(args, ["version"] | ["import", ..] | [_, "import", ..])
         .then(|| crate::kicad_install::use_throwaway_settings(cmd.as_std_mut()));
 
     #[cfg(any(test, feature = "test-support"))]
