@@ -279,6 +279,7 @@ pub const OTHER_TOOLS: &[&str] = &[
     "delete_via",
     "delete_zone",
     "derive_symbol",
+    "downgrade_design",
     "download_jlcpcb_database",
     "duplicate_component",
     "duplicate_sheet",

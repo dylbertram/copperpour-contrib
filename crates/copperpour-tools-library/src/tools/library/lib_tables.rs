@@ -2051,6 +2051,46 @@ pub fn quote_lib_table_string(value: &str) -> String {
     format!("\"{}\"", escape_library_string(value))
 }
 
+/// Give the library tables of `copy`, which `kicad-cli project downgrade` made
+/// of `project`, the paths that the project's own have.
+///
+/// KiCad 11.0.0-rc1 puts the directory it writes to in front of every path, also
+/// of `${KIPRJMOD}/own.pretty` and of one outside the project
+/// (`legacyLibraryTables`, `kicad/project_downgrade.cpp`), so that an older KiCad
+/// finds none of the libraries.
+pub fn restore_downgraded_library_paths(project: &Path, copy: &Path) -> anyhow::Result<()> {
+    for name in ["fp-lib-table", "sym-lib-table"] {
+        let table = copy.join(name);
+        if !table.exists() {
+            continue;
+        }
+        let rows = parse_lib_table(&std::fs::read_to_string(project.join(name))?);
+        let written = std::fs::read_to_string(&table)?;
+        // KiCad writes one row to a line, each with `options` after `uri`.
+        let mut parts = written.split("(uri ");
+        let mut restored = parts.next().unwrap_or_default().to_owned();
+        let parts: Vec<&str> = parts.collect();
+        anyhow::ensure!(
+            parts.len() == rows.len(),
+            "kicad-cli wrote {} of the {} rows of {name}",
+            parts.len(),
+            rows.len()
+        );
+        for (part, row) in parts.into_iter().zip(&rows) {
+            let uri = row["uri"].as_str().unwrap_or_default();
+            let uri = project_relative_uri(Path::new(uri), project);
+            let Some(end) = part.find(") (options ") else {
+                anyhow::bail!("kicad-cli wrote a row of {name} without options");
+            };
+            restored.push_str("(uri ");
+            restored.push_str(&quote_lib_table_string(&uri));
+            restored.push_str(&part[end..]);
+        }
+        std::fs::write(&table, restored)?;
+    }
+    Ok(())
+}
+
 pub(super) fn persist_lib_table_registration(
     table_path: &Path,
     expected: &str,
