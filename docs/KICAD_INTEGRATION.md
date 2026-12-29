@@ -20,6 +20,7 @@ These features depend on the version:
 | BOM and netlist export from a child sheet | Exported | Refused, naming the project root to use |
 | Merge and split check of `rename_schematic_net_label` | KiCad 10's net joins | KiCad 11's net joins |
 | `add_drc_exclusion` and `remove_drc_exclusion` | Refused | Available for a board saved by KiCad 11 |
+| `downgrade_design`, a copy that KiCad 10 or 9 opens | Refused | Available |
 
 The merge and split check follows the version that the server's
 [`kicad_cli`](CONFIGURATION.md#set-executable-paths) reports, not the version that saved
