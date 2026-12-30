@@ -158,16 +158,22 @@ async fn a_symbol_of_the_sheet_can_be_edited_moved_and_deleted() {
 #[tokio::test]
 async fn a_designator_either_project_holds_is_refused() {
     for held in ["R5", "R9"] {
-        let (_directory, sheet) = projects();
-        let before = std::fs::read(&sheet).unwrap();
-        let result = served("add_schematic_component", &sheet, resistor(held)).await;
-        assert_eq!(
-            extract_error_kind(&result).as_deref(),
-            Some("invalid_argument"),
-            "{held}: {}",
-            result_text(&result)
-        );
-        assert_eq!(std::fs::read(&sheet).unwrap(), before);
+        let rename = json!({ "reference": "R1", "new_reference": held });
+        for (tool, args) in [
+            ("add_schematic_component", resistor(held)),
+            ("edit_schematic_component", rename),
+        ] {
+            let (_directory, sheet) = projects();
+            let before = std::fs::read(&sheet).unwrap();
+            let result = served(tool, &sheet, args).await;
+            assert_eq!(
+                extract_error_kind(&result).as_deref(),
+                Some("invalid_argument"),
+                "{tool} {held}: {}",
+                result_text(&result)
+            );
+            assert_eq!(std::fs::read(&sheet).unwrap(), before);
+        }
     }
 }
 
