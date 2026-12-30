@@ -350,6 +350,48 @@ async fn move_via_moves_a_via_and_reads_back_its_position() {
     );
 }
 
+/// KiCad before 10.0.7 sends no teardrop settings, so the move would erase
+/// those its board text shows (#2111).
+#[tokio::test]
+async fn move_via_refuses_to_erase_teardrop_settings() {
+    use kiapi::common::commands;
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_file(&dir);
+    let store = Arc::new(Mutex::new(ItemStore {
+        items: vec![via("v-1", "GND", 1.0, 2.0)],
+        ..Default::default()
+    }));
+    let server = spawn_kicad_holding_items(
+        &board,
+        vec![],
+        store.clone(),
+        |_| {},
+        |command, _| {
+            let request = command
+                .type_url
+                .ends_with("SaveDocumentToString")
+                .then(|| commands::SaveDocumentToString::decode(command.value.as_slice()))?;
+            Some(copperpour_ipc::builders::pack_any(
+                &commands::SavedDocumentResponse {
+                    document: request.unwrap().document,
+                    contents: "(kicad_pcb (via (teardrops (enabled yes)) (uuid \"v-1\")))".into(),
+                },
+                "kiapi.common.commands.SavedDocumentResponse",
+            ))
+        },
+    );
+    let result = handle_move_via(
+        &json!({ "board": board, "uuid": "v-1", "x": 5.0, "y": 6.0 }),
+        &ctx_talking_to(server.address().to_string()),
+    )
+    .await
+    .unwrap();
+    let body = body(&result);
+    assert_eq!(body["error"]["kind"], "plan_blocked", "{body}");
+    assert!(body["message"].as_str().unwrap().contains("v-1"), "{body}");
+    assert_eq!(store.lock().unwrap().updates, 0);
+}
+
 #[tokio::test]
 async fn moved_via_at_destination_without_net_is_uncertain() {
     let dir = tempfile::tempdir().unwrap();

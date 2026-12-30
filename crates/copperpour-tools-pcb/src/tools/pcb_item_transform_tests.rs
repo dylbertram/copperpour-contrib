@@ -3964,6 +3964,56 @@ async fn an_unselected_track_kicad_renets_is_restored_with_the_batch() {
     assert_eq!(scene.state.lock().unwrap().updates, 2);
 }
 
+/// [`LONE_VIA`] with teardrop settings, in the board text only, as KiCad
+/// before 10.0.7 has them (#2111).
+fn with_teardrops_on_the_lone_via() -> State {
+    let mut state = State::of(&ISSUE_96);
+    state.edit(LONE_VIA, |item| {
+        let Item::Via(via) = item else {
+            panic!("{LONE_VIA} is not a via")
+        };
+        via.teardrop = None;
+    });
+    state.change_text(
+        LONE_VIA,
+        "(uuid",
+        "(teardrops\n\t\t\t(enabled yes)\n\t\t)\n\t\t(uuid",
+    );
+    state
+}
+
+#[tokio::test]
+async fn moving_a_via_whose_teardrop_settings_would_be_erased_is_refused() {
+    let scene = Scene::new(with_teardrops_on_the_lone_via()).await;
+    let (error, result) = scene
+        .call(json!({"uuids": [LONE_VIA], "offset": {"x": 1, "y": 0}}))
+        .await;
+    assert!(error, "{result}");
+    assert_eq!(result["error"]["kind"], "plan_blocked", "{result}");
+    let reason = result["error"]["reasons"][0].as_str().unwrap();
+    assert!(reason.contains(LONE_VIA), "{result}");
+    assert_eq!(scene.state.lock().unwrap().count("BeginCommit"), 0);
+}
+
+/// A via KiCad moved to another net still goes back on it, and the answer
+/// says what it lost (#2111).
+#[tokio::test]
+async fn an_unselected_via_restored_without_its_teardrop_settings_is_named() {
+    let mut state = with_teardrops_on_the_lone_via();
+    state.faults.renet = Some(LONE_VIA);
+    let before = state.items.clone();
+    let scene = Scene::new(state).await;
+    let (error, result) = scene
+        .apply(json!({"references": ["R2"], "uuids": [TIED_VIA], "offset": {"x": 1, "y": 0}}))
+        .await;
+    assert!(error, "{result}");
+    assert_eq!(result["error"]["kind"], "plan_blocked", "{result}");
+    let lost = result["error"]["reasons"][1].as_str().unwrap();
+    assert!(lost.contains("teardrop settings"), "{result}");
+    assert!(lost.contains(LONE_VIA), "{result}");
+    assert_eq!(scene.items(), before);
+}
+
 /// The restoring commit stages its group removals first too; a removal KiCad
 /// refused leaves the moved items where the first commit put them.
 #[tokio::test]

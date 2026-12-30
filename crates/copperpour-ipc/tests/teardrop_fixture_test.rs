@@ -8,6 +8,7 @@ use copperpour_ipc::client::{IpcTeardropTargetKind, KiCadIpcClient};
 use copperpour_ipc::proto::kiapi;
 use prost::Message;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 mod mock_kicad;
 use mock_kicad::{reply_with, spawn_mock};
@@ -131,6 +132,83 @@ fn a_zero_length_limit_in_the_capture_is_no_constraint() {
         .find(|t| t.kind == IpcTeardropTargetKind::Via)
         .unwrap();
     assert_eq!(decoded.settings.max_width_nm, None);
+}
+
+/// KiCad before 10.0.7 sends a via without its teardrop settings and puts the
+/// defaults on one it is sent without them (#2111). Such an update is refused
+/// unsent when the board text shows settings to lose or cannot be read, and
+/// goes through otherwise.
+#[test]
+fn an_update_that_would_erase_a_vias_teardrop_settings_is_not_sent() {
+    let captured = kiapi::common::commands::GetItemsResponse::decode(CAPTURE).unwrap();
+    let via = captured
+        .items
+        .iter()
+        .find(|item| builders::any_is(item, "kiapi.board.types.Via"))
+        .unwrap();
+    let with_settings = kiapi::board::types::Via::decode(via.value.as_slice()).unwrap();
+    let id = with_settings.id.clone().unwrap().value;
+    let without = kiapi::board::types::Via {
+        teardrop: None,
+        ..with_settings.clone()
+    };
+    // The same via with no `(teardrops …)`: KiCad writes none for the defaults.
+    let at = BOARD.find("\n\t\t(teardrops\n").unwrap();
+    let end = at + BOARD[at..].find("\n\t\t)\n").unwrap() + "\n\t\t)".len();
+    let defaults = format!("{}{}", &BOARD[..at], &BOARD[end..]);
+
+    for (via, board, refused) in [
+        (&without, BOARD, Some(id.as_str())),
+        (&without, "(kicad_sch)", Some("cannot be read")),
+        (&without, defaults.as_str(), None),
+        (&with_settings, BOARD, None),
+    ] {
+        let sent = Arc::new(Mutex::new(0));
+        let (count, contents) = (sent.clone(), board.to_string());
+        let server = spawn_mock(move |request| {
+            let command = request.message.expect("a command");
+            Some(reply_with(if command.type_url.ends_with("UpdateItems") {
+                *count.lock().unwrap() += 1;
+                let ok = kiapi::common::commands::ItemStatus {
+                    code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                    error_message: String::new(),
+                };
+                builders::pack_any(
+                    &kiapi::common::commands::UpdateItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        updated_items: vec![kiapi::common::commands::ItemUpdateResult {
+                            status: Some(ok),
+                            item: None,
+                        }],
+                    },
+                    "kiapi.common.commands.UpdateItemsResponse",
+                )
+            } else {
+                assert!(command.type_url.ends_with("SaveDocumentToString"));
+                builders::pack_any(
+                    &kiapi::common::commands::SavedDocumentResponse {
+                        document: Some(document()),
+                        contents: contents.clone(),
+                    },
+                    "kiapi.common.commands.SavedDocumentResponse",
+                )
+            }))
+        });
+        let result = KiCadIpcClient::new(&server.url).update_items_in(
+            document(),
+            vec![builders::pack_any(via, "kiapi.board.types.Via")],
+        );
+        assert_eq!(result.is_err(), refused.is_some(), "{result:?}");
+        assert_eq!(*sent.lock().unwrap(), usize::from(refused.is_none()));
+        if let (Err(error), Some(because)) = (result, refused) {
+            let refusal = copperpour_ipc::PreflightRefusal::from_error(&error).unwrap();
+            assert!(refusal.reason.contains(because), "{refusal:?}");
+        }
+    }
+    // With no via to check, a planning tool's board text does not matter.
+    let sent = builders::pack_any(&with_settings, "kiapi.board.types.Via");
+    copperpour_ipc::client::refuse_lost_via_teardrops("(kicad_sch)", &[sent]).unwrap();
 }
 
 /// The fixture board is KiCad's own output, as the README says.
