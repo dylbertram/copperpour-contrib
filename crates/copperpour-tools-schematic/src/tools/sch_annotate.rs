@@ -1215,9 +1215,9 @@ fn placements_on_other_sheets(
     (placements, consulted, unreadable)
 }
 
-/// The numbered designators a placement may not take: those the project's
-/// placements already hold, on the sheet it joins and on every other sheet of
-/// the hierarchy that owns it.
+/// The numbered designators a placement or a rename may not take: those the
+/// project's placements already hold, on the sheet it is on and on every other
+/// sheet of the hierarchy that owns it.
 ///
 /// eeschema's annotation check reports two placements of one designator as
 /// duplicate items unless they are distinct units of one multi-unit part
@@ -1232,7 +1232,7 @@ pub struct DesignatorsInUse {
     schematic: std::path::PathBuf,
     projects: Vec<String>,
     /// The top-level sheets of those projects.
-    roots: Vec<std::path::PathBuf>,
+    roots: Vec<crate::tools::TopLevelSheet>,
     operation: &'static str,
     /// The argument that named the designator, which a refusal names.
     argument: &'static str,
@@ -1257,13 +1257,47 @@ impl DesignatorsInUse {
             roots: context
                 .owners
                 .iter()
-                .flat_map(|owner| &owner.top_level_sheets)
-                .map(|top_level| top_level.schematic.clone())
+                .flat_map(|owner| owner.top_level_sheets.clone())
                 .collect(),
             operation,
             argument,
             other_sheets: None,
         }
+    }
+
+    /// Refuse a rename to `reference` when the designator is numbered and a
+    /// placement holds it that the renamed ones are not other units of.
+    /// `content` is the sheet as the call would leave it, and `renamed` the
+    /// uuids of the part's units.
+    pub(crate) fn check_rename(
+        schematic: &Path,
+        operation: &'static str,
+        content: &str,
+        renamed: &[String],
+        reference: &str,
+    ) -> Result<Option<Self>, CallToolResult> {
+        if parse_designator(reference).number.is_none() {
+            return Ok(None);
+        }
+        let owners = crate::tools::resolve_schematic_owners(schematic)
+            .map_err(crate::tools::SchematicTargetError::into_tool_result)?;
+        let mut in_use = Self {
+            schematic: schematic.to_path_buf(),
+            projects: owners.iter().map(|owner| owner.project_name()).collect(),
+            roots: owners
+                .into_iter()
+                .flat_map(|owner| owner.top_level_sheets)
+                .collect(),
+            operation,
+            argument: "new_reference",
+            other_sheets: None,
+        };
+        let (joining, own): (Vec<_>, Vec<_>) = parse_file(schematic, content)
+            .map_err(|error| in_use.designator_read_refusal(error))?
+            .into_iter()
+            .partition(|symbol| renamed.contains(&symbol.uuid));
+        in_use.refuse_held(&own, &joining, reference)?;
+        Ok(Some(in_use))
     }
 
     /// Refuse a placement of `lib_id` unit `unit` under `reference` when the
@@ -1285,27 +1319,6 @@ impl DesignatorsInUse {
         let tree = parse_sexp(&sheet.to_source())
             .map_err(|error| self.designator_read_refusal(error.to_string()))?;
         let own = placed_symbols(&tree).map_err(|error| self.designator_read_refusal(error))?;
-        let (others, _) = self.other_sheets.get_or_insert_with(|| {
-            let roots = self.roots.iter().cloned();
-            let (placements, _, unreadable) = placements_on_other_sheets(roots, &self.schematic);
-            (placements, unreadable)
-        });
-        let file = self.schematic.display().to_string();
-        // A placement holds the designator once, however many of its instance
-        // records carry it: on a sheet placed more than once each does.
-        let holders: Vec<(&str, &PlacedSymbol)> = own
-            .iter()
-            .map(|symbol| (file.as_str(), symbol))
-            .chain(others.iter().map(|(file, symbol)| (file.as_str(), symbol)))
-            .filter(|(_, symbol)| {
-                symbol.paths.iter().any(|entry| {
-                    self.projects.contains(&entry.project) && entry.reference == reference
-                })
-            })
-            .collect();
-        if holders.is_empty() {
-            return Ok(());
-        }
         let candidate = PlacedSymbol {
             uuid: String::new(),
             lib_symbol: lib_id.to_string(),
@@ -1321,11 +1334,66 @@ impl DesignatorsInUse {
             property_reference: reference.to_string(),
             paths: Vec::new(),
         };
-        let mut members: Vec<&PlacedSymbol> = holders.iter().map(|(_, symbol)| *symbol).collect();
-        members.push(&candidate);
+        self.refuse_held(&own, &[candidate], reference)
+    }
+
+    /// Refuse `joining`, one part's placements, under `reference` when a
+    /// placement in `own` or on another sheet holds it and they are not all
+    /// units of one part.
+    fn refuse_held(
+        &mut self,
+        own: &[PlacedSymbol],
+        joining: &[PlacedSymbol],
+        reference: &str,
+    ) -> Result<(), CallToolResult> {
+        let (others, _) = self.other_sheets.get_or_insert_with(|| {
+            let roots = self.roots.iter().map(|root| root.schematic.clone());
+            let (placements, _, unreadable) = placements_on_other_sheets(roots, &self.schematic);
+            (placements, unreadable)
+        });
+        let file = self.schematic.display().to_string();
+        // A placement holds the designator once, however many of its instance
+        // records carry it: on a sheet placed more than once each does. In a
+        // project it has no record for by name, KiCad reads the records whose
+        // paths start at the project's root, which a project saved under a new
+        // name keeps, and otherwise shows the Reference.
+        let holders: Vec<(&str, &PlacedSymbol)> = own
+            .iter()
+            .map(|symbol| (file.as_str(), symbol))
+            .chain(others.iter().map(|(file, symbol)| (file.as_str(), symbol)))
+            .filter(|(_, symbol)| {
+                let held_in = |ours: &dyn Fn(&PathReference) -> bool| {
+                    let mut records = symbol.paths.iter().filter(|entry| ours(entry)).peekable();
+                    records.peek()?;
+                    Some(records.any(|entry| entry.reference == reference))
+                };
+                held_in(&|entry| self.projects.contains(&entry.project))
+                    .or_else(|| {
+                        held_in(&|entry| {
+                            let root = entry.path.split('/').nth(1);
+                            self.roots.iter().any(|sheet| root == Some(&sheet.uuid))
+                        })
+                    })
+                    .unwrap_or(symbol.property_reference == reference)
+            })
+            .collect();
+        if holders.is_empty() {
+            return Ok(());
+        }
+        let members: Vec<&PlacedSymbol> = holders
+            .iter()
+            .map(|(_, symbol)| *symbol)
+            .chain(joining)
+            .collect();
         if package_identity(&members) == Identity::OnePackage {
             return Ok(());
         }
+        let joining = crate::tools::join_bounded(joining, 3, |symbol| {
+            format!(
+                "{} unit {} value '{}'",
+                symbol.lib_symbol, symbol.unit, symbol.value
+            )
+        });
         let held = crate::tools::join_bounded(&holders, 3, |(file, symbol)| {
             format!(
                 "{} unit {} value '{}' at ({}, {}) in {file}",
@@ -1337,6 +1405,9 @@ impl DesignatorsInUse {
                 "Omit reference to place it as '{}?' for annotate_schematic to number",
                 parse_designator(reference).prefix
             ),
+            "new_reference" => "Give a designator no placement holds; to swap two, move one to a \
+                                free designator first"
+                .to_string(),
             argument => format!(
                 "Give a {argument} whose designators no placement holds; left out, it is one \
                  above the highest number on this sheet alone"
@@ -1346,8 +1417,7 @@ impl DesignatorsInUse {
             self.argument,
             format!(
                 "'{reference}' is already placed: {held}. Only another unit of that multi-unit \
-                 part, with its value, may share it, and {lib_id} unit {unit} value '{value}' is \
-                 not one. {remedy}"
+                 part, with its value, may share it, and {joining} is not one. {remedy}"
             ),
         ))
     }
