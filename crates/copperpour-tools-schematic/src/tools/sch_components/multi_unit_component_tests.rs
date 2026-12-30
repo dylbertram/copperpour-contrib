@@ -982,8 +982,8 @@ async fn move_with_an_unplaced_unit_is_refused_without_writing() {
 }
 
 /// A second placement of a unit that is already placed, a state KiCad
-/// reports as duplicate items, placed unannotated and renamed, since a
-/// placement under the designator is refused. A move that names that unit
+/// reports as duplicate items, placed unannotated and renamed in the file,
+/// since the tools refuse the designator. A move that names that unit
 /// is refused as an ambiguous target, as every component edit refuses it,
 /// and writes nothing.
 #[tokio::test]
@@ -1002,14 +1002,10 @@ async fn move_with_a_unit_on_two_placements_is_ambiguous_and_writes_nothing() {
     .await
     .unwrap();
     assert!(!placed.is_error, "{placed:?}");
-    let renamed = handle_edit_schematic_component(
-        &json!({ "schematic": path, "reference": "U?", "new_reference": "U1" }),
-        &context(),
-    )
-    .await
-    .unwrap();
-    assert!(!renamed.is_error, "{renamed:?}");
-    let before = std::fs::read_to_string(&path).unwrap();
+    let before = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"U?\"", "\"U1\"");
+    std::fs::write(&path, &before).unwrap();
     let result = handle_move_schematic_component(
         &json!({
             "schematic": path,
@@ -2409,16 +2405,19 @@ async fn a_field_is_carried_to_a_new_name_in_one_call() {
     }));
 }
 
-/// A rename onto a designator another part carries: the removal counts
-/// only the bound part's units, and the other part keeps its field.
+/// A rename onto the designator of the part's other units: the removal
+/// counts only the bound unit, and the others keep their field.
 #[tokio::test]
-async fn removals_ahead_of_a_rename_onto_a_designator_in_use_touch_only_the_bound_part() {
+async fn removals_ahead_of_a_rename_onto_a_designator_in_use_touch_only_the_bound_unit() {
     let (_directory, path) = fields_fixture();
+    let sheet = std::fs::read_to_string(&path).unwrap();
+    let apart = copperpour_tool_api::test_support::with_a_unit_apart(&sheet);
+    std::fs::write(&path, apart).unwrap();
     let result = body(
         handle_edit_schematic_component(
             &json!({
                 "schematic": path,
-                "reference": "R1",
+                "reference": "U2",
                 "new_reference": "U1",
                 "remove_fields": ["MPN"]
             }),
@@ -2436,10 +2435,9 @@ async fn removals_ahead_of_a_rename_onto_a_designator_in_use_touch_only_the_boun
         "{result}"
     );
     let source = std::fs::read_to_string(&path).unwrap();
-    assert!(!source.contains("MPN-679-R1"), "{source}");
     assert_eq!(
         source.matches("(property \"MPN\" \"MPN-679-U1\"").count(),
-        3
+        2
     );
 }
 
