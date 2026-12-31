@@ -583,7 +583,9 @@ pub mod board_mock {
             reply(
                 kiapi::common::ApiStatusCode::AsOk,
                 "",
-                respond(&command).or_else(|| empty_saved_board(&command)),
+                respond(&command)
+                    .or_else(|| empty_saved_board(&command))
+                    .or_else(|| kicad_version(&command, 10)),
             )
         })
     }
@@ -611,6 +613,22 @@ pub mod board_mock {
             },
             "kiapi.common.commands.SavedDocumentResponse",
         ))
+    }
+
+    /// KiCad `major`.0.0's answer to a `GetVersion`.
+    pub fn kicad_version(command: &prost_types::Any, major: u32) -> Option<prost_types::Any> {
+        command.type_url.ends_with("GetVersion").then(|| {
+            copperpour_ipc::builders::pack_any(
+                &kiapi::common::commands::GetVersionResponse {
+                    version: Some(kiapi::common::types::KiCadVersion {
+                        major,
+                        full_version: format!("{major}.0.0"),
+                        ..Default::default()
+                    }),
+                },
+                "kiapi.common.commands.GetVersionResponse",
+            )
+        })
     }
 
     /// As [`spawn_kicad_holding_board`], for the two answers that are not
@@ -745,7 +763,9 @@ pub mod board_mock {
                     "kiapi.common.commands.GetOpenDocumentsResponse",
                 ))
             } else {
-                respond(&command).or_else(|| empty_saved_board(&command))
+                respond(&command)
+                    .or_else(|| empty_saved_board(&command))
+                    .or_else(|| kicad_version(&command, 10))
             };
             kiapi::common::ApiResponse {
                 status: Some(kiapi::common::ApiResponseStatus {

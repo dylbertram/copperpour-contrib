@@ -11,5 +11,6 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
         super::pcb_zone_stitching::edge_stitching_tool(),
     ];
     tools.extend(super::pcb_board_zones::tools());
+    tools.push(super::pcb_via_stitching_areas::tool());
     tools
 }
