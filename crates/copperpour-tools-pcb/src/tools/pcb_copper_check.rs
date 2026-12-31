@@ -1001,6 +1001,40 @@ impl PlannedCopper {
         }
     }
 
+    /// A track, arc or via in KiCad's own message.
+    pub(crate) fn message(item: String, message: &prost_types::Any) -> anyhow::Result<Self> {
+        use kiapi::board::types::{Arc, Track, Via};
+        let bytes = message.value.as_slice();
+        let layer = |layer: i32| {
+            BoardLayer::try_from(layer).with_context(|| format!("{item} is on no known layer"))
+        };
+        let (span, copper) = if any_is(message, "kiapi.board.types.Track") {
+            let track = Track::decode(bytes)?;
+            let layer = layer(track.layer)?;
+            ((layer, layer), track_obstacle(&track)?)
+        } else if any_is(message, "kiapi.board.types.Arc") {
+            let arc = Arc::decode(bytes)?;
+            let layer = layer(arc.layer)?;
+            ((layer, layer), arc_obstacle(&arc)?)
+        } else {
+            let via = Via::decode(bytes)?;
+            let drill = via
+                .pad_stack
+                .as_ref()
+                .and_then(|stack| stack.drill.as_ref());
+            let drill = drill.with_context(|| format!("{item} has no drill"))?;
+            let span = (layer(drill.start_layer)?, layer(drill.end_layer)?);
+            (span, via_obstacle(&via, span.0)?)
+        };
+        Ok(Self {
+            item,
+            kind: copper.kind,
+            net: copper.net,
+            span,
+            capsules: copper.capsules,
+        })
+    }
+
     fn on(&self, layer: BoardLayer) -> bool {
         (self.span.0 as i32..=self.span.1 as i32).contains(&(layer as i32))
     }
@@ -1099,6 +1133,13 @@ impl PlannedCheck {
         })
     }
 
+    /// The check without its contacts with copper that has no net.
+    pub(crate) fn between_nets(mut self) -> Self {
+        self.conflicts
+            .retain(|conflict| !conflict.item_net.is_empty());
+        self
+    }
+
     /// The conflicts of the planned items whose names `keep` accepts, with the
     /// same coverage: what one of several candidates tested in one check found.
     pub(crate) fn of_items(&self, keep: impl Fn(&str) -> bool) -> PlannedCheck {
@@ -1156,7 +1197,8 @@ pub(crate) fn planned_contacts(planned: &[PlannedCopper]) -> Vec<String> {
 
 /// Test `planned` against the board KiCad holds: each item against the pads
 /// of other nets on its layers, with KiCad's own outlines, and against the
-/// vias, tracks and arcs of other nets, less those in `ignored`. Reads only. A
+/// vias, tracks and arcs of other nets, less those in `ignored`, which can name
+/// a footprint too, for its pads. Reads only. A
 /// check that cannot complete is Copperpour's `check_incomplete` refusal, but
 /// KiCad turning a read away as busy keeps its retry guidance.
 pub(crate) fn check_planned(
@@ -1182,13 +1224,14 @@ fn test_planned(
     ignored: &HashSet<String>,
 ) -> anyhow::Result<PlannedCheck> {
     let copper = enabled_copper(client, &document)?;
-    let footprints = inventory::<kiapi::board::types::FootprintInstance>(
+    let mut footprints = inventory::<kiapi::board::types::FootprintInstance>(
         client,
         &document,
         Kot::KotPcbFootprint,
         "kiapi.board.types.FootprintInstance",
         |footprint| footprint.id.as_ref(),
     )?;
+    footprints.retain(|footprint| !ignored.contains(&kiid(&footprint.id)));
     let mut vias = inventory::<kiapi::board::types::Via>(
         client,
         &document,
