@@ -405,7 +405,7 @@ pub fn tools<F: crate::tools::ContextFlavor>() -> Vec<ToolDef<F>> {
 }
 
 const QUERY_PROJECT_NAME_DESC: &str = "Project name key for instance entries. Default: the \
-     project that owns the schematic, or the schematic file's stem when none does";
+     first project that owns the schematic, or the schematic file's stem when none does";
 const PLACED_PROJECT_NAME_DESC: &str = "Project name key for instance entries. Default: the \
-     project that owns the schematic, or the schematic file's stem when none does. A name \
-     other than the owning project's is refused";
+     first project that owns the schematic, or the schematic file's stem when none does. A \
+     name other than an owning project's is refused";
