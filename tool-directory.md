@@ -28,6 +28,13 @@ properties and copper thieving settings. One that would erase such data, such as
 tools with `plan_blocked`
 ([migration note](docs/API_MIGRATIONS.md#live-pcb-edits-keep-data-only-a-newer-kicad-has-or-refuse-patch-release)).
 
+On KiCad before 10.0.7, a live PCB edit that rewrites a via turns off its `free` setting
+and one that rewrites a placed footprint resets its pads' teardrop settings. The call goes
+through and reports affected via UUIDs and pads (or that pad settings could not be
+checked) in `not_carried`, in dry runs too. `update_footprints_from_library` and
+`repair_corrupted_footprints` also report reset pad teardrops on KiCad 10.0.7 and newer
+([migration note](docs/api-migrations/settings-reset-before-kicad-10-0-7.md)).
+
 Schematic tools that keep clear of labels and pin text when they place or route measure it
 at the owning project's text offset and label size ratios. They return `text_ratios` only
 when they had to assume KiCad's defaults

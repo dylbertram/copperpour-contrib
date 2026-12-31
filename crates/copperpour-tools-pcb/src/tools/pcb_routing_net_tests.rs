@@ -1040,3 +1040,8 @@ async fn staged_post_commit_failed_commit_and_restoration_readbacks_are_uncertai
 async fn renetting_a_via_whose_teardrop_settings_would_be_erased_is_refused() {
     Scene::refuses_to_erase_teardrops(TOOL, json!({"net": "VCC"})).await;
 }
+
+#[tokio::test]
+async fn a_free_via_this_kicad_resets_is_named() {
+    Scene::names_the_free_via_it_resets(TOOL, json!({"net": "VCC"})).await;
+}

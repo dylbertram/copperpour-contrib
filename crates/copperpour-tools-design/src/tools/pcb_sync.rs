@@ -1318,6 +1318,15 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             let omissions = updates_omitted || plan.locked_omission || !plan.skipped.is_empty()
                 || tracks_left_unchecked || plan.diagnostics.len() > before_omissions;
 
+            if dry_run {
+                // As the board holds them: the apply sends each whole.
+                let updated = plan.changes.iter().filter_map(|change| match change {
+                    PlannedChange::Update { kiid, .. } => snapshot.items.get(kiid).cloned(),
+                    _ => None,
+                });
+                let sent: Vec<_> = updated.chain(copper).collect();
+                client.note_settings_reset_in(&snapshot.document, &sent);
+            }
             if dry_run || plan.status == PlanStatus::Conflict {
                 let status = match plan.status {
                     PlanStatus::Ready => "ready",

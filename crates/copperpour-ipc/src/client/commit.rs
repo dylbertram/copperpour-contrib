@@ -231,6 +231,7 @@ impl KiCadIpcClient {
             commit_open: std::sync::atomic::AtomicBool::new(false),
             staged_read: Default::default(),
             read_items: self.read_items.clone(),
+            reset_log: self.reset_log.clone(),
         };
         scoped.run_commit_with_reply_policy(description, operation, checked)
     }
@@ -423,6 +424,7 @@ impl KiCadIpcClient {
         })?;
         self.commit_open
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reset_log_commit_began();
         Ok(id)
     }
 
@@ -457,6 +459,9 @@ impl KiCadIpcClient {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if reply.is_ok() && action == kiapi::common::commands::CommitAction::CmaCommit {
             let _ = self.accepted_change.set("EndCommit".to_string());
+        }
+        if reply.is_ok() && action == kiapi::common::commands::CommitAction::CmaDrop {
+            self.reset_log_commit_dropped();
         }
         reply
     }

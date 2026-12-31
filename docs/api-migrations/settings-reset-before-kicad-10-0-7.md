@@ -1,0 +1,29 @@
+### Live PCB edits report reset via and pad settings in `not_carried` (minor release)
+
+Issue #2149. On KiCad before 10.0.7, rewriting an existing via turned off its `free`
+setting and rewriting a placed footprint reset its pads' teardrop settings without telling
+the caller. `transform_pcb_items` answered `mutation_outcome_uncertain` when those
+settings were the only other change besides the move.
+
+Every tool that updates existing vias or footprints on the live board now lets the call go
+through and adds a `not_carried` array of strings to the reply (or appends to an existing
+one), with one sentence per kind: the UUIDs of vias that lost their `free` setting, and
+the pads (footprint reference and pad numbers) whose teardrop settings were reset. Only
+vias and pads that actually had those settings are named. Tools with a dry run name them
+in dry runs too. Error replies carry `not_carried` when the write stood (such as after a
+put-back in a second commit), while dropped commits are not named. If KiCad's board text
+cannot be read, `not_carried` says the pad teardrop settings of the named footprints could
+not be checked. `transform_pcb_items` no longer answers `mutation_outcome_uncertain` when
+only these two settings changed on an item it moved.
+
+`update_footprints_from_library` and `repair_corrupted_footprints` take pads from the
+library, so they reset pad teardrop settings on KiCad 10.0.7 and newer too and name them
+there as well. No argument changed; the `plan_blocked` refusal for a via's own teardrop
+settings (#2111) and everything else on KiCad 10.0.7 or newer are unchanged.
+
+Read `not_carried` after live PCB edits. For a named via, KiCad may later change its net
+to that of copper it touches; undo in KiCad or clear "Automatically update via nets" in
+the via's properties. For named pads, undo in KiCad or set their teardrops again there
+(their teardrop copper is usually gone). KiCad 10.0.7 or newer avoids it. Clients that
+require `not_carried` to be absent or its type unknown on tools that never returned it
+before should accept an array of strings.
