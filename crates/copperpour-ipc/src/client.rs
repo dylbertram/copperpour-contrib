@@ -22,9 +22,11 @@ use tracing::{debug, warn};
 
 mod footprint_edit;
 mod footprint_pads;
+mod reset_settings;
 mod teardrops;
 mod text_edit;
 pub use footprint_pads::FootprintEditTargetError;
+pub use reset_settings::{ResetSettings, update_resets_settings, with_library_pads};
 pub use teardrops::{
     DIFF_NODES_LIMIT, IpcTeardropApplied, IpcTeardropApplyOutcome, IpcTeardropEdit,
     IpcTeardropRefusal, IpcTeardropSettings, IpcTeardropTarget, IpcTeardropTargetKind,
