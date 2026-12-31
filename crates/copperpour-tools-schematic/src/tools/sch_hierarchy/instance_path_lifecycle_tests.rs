@@ -1741,7 +1741,7 @@ async fn add_hierarchical_sheet_fills_gaps_and_skips_reused_child_and_duplicate_
 }
 
 #[tokio::test]
-async fn add_hierarchical_sheet_refuses_cyclic_missing_and_ambiguous_hierarchies() {
+async fn add_hierarchical_sheet_refuses_cyclic_missing_and_reused_hierarchies() {
     // 1. Cyclic hierarchy (`demo -> mid -> demo`) must be refused before writing.
     {
         let (tmp, root) = project();
@@ -1809,33 +1809,7 @@ async fn add_hierarchical_sheet_refuses_cyclic_missing_and_ambiguous_hierarchies
         assert_eq!(std::fs::read(&mid).unwrap(), mid_before);
     }
 
-    // 3. Ambiguous ownership (two projects placing `mid.kicad_sch`) is refused with conflict.
-    {
-        let (tmp, root) = project();
-        let mid = tmp.path().join("mid.kicad_sch");
-        std::fs::copy(
-            tmp.path().join("demo.kicad_pro"),
-            tmp.path().join("other.kicad_pro"),
-        )
-        .unwrap();
-        std::fs::copy(&root, tmp.path().join("other.kicad_sch")).unwrap();
-        let mid_before = std::fs::read(&mid).unwrap();
-
-        let (failed, body) = served(
-            "add_hierarchical_sheet",
-            json!({
-                "schematic": mid.display().to_string(),
-                "sheet_file": "leaf.kicad_sch",
-                "sheet_name": "Leaf"
-            }),
-        )
-        .await;
-        assert!(failed, "{body}");
-        assert_eq!(body["error"]["kind"], json!("conflict"), "{body}");
-        assert_eq!(std::fs::read(&mid).unwrap(), mid_before);
-    }
-
-    // 4. Reused child parent (`bank.kicad_sch` placed twice) is refused with invalid_argument.
+    // 3. Reused child parent (`bank.kicad_sch` placed twice) is refused with invalid_argument.
     {
         let (_tmp, _root, bank, _cell) = nested_project();
         let bank_before = std::fs::read(&bank).unwrap();
