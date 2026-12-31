@@ -978,6 +978,20 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                 )));
             }
         }
+        let nothing_done = "Nothing was planned or applied.";
+        match super::cli_refusal::output_folder_refusal("output", output, nothing_done) {
+            Ok(None) => {}
+            Ok(Some(refusal)) => return Ok(refused(refusal)),
+            Err(error) => {
+                let reason = format!("{error:#}");
+                return Ok(refused(CallToolResult::error_kind(
+                    crate::mcp::error::ToolErrorKind::HandlerError {
+                        reason: reason.clone(),
+                    },
+                    format!("Tool error: {reason}. {nothing_done}"),
+                )));
+            }
+        }
     }
     let temp = match tempfile::Builder::new().suffix(".net").tempfile() {
         Ok(temp) => temp,
