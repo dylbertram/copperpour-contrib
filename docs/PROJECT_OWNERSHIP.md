@@ -83,8 +83,12 @@ reads its own `(project ...)` record from every symbol
   `repair_instance_metadata` adds the missing records.
 - `annotate_schematic` with file scope takes `project` to choose whose records to
   number, and reads that project's other sheets.
-- Adding, editing or deleting a sheet inside the shared one, moving objects between
-  sheets and renaming labels from it still return `conflict`.
+- `move_schematic_objects_between_sheets` and `apply_schematic_split` plan, check with
+  `kicad-cli`, and update both sheets and each project's same-named PCB together when
+  every owning project in the folder places both sheets once; moving when only one sheet
+  is shared stays refused with `plan_blocked`.
+- Adding, editing or deleting a sheet inside the shared one and renaming labels from it
+  still return `conflict`.
 
 ## Hierarchy annotation
 
