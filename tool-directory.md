@@ -952,9 +952,10 @@ Each `drop` entry lists the `lost_references` the sheet would no longer hold, an
 A dry run by default; apply takes its `plan_revision`.
 
 #### `move_schematic_objects_between_sheets`
-Move circuit objects selected by UUID between two single-instance sheets in one saved project.
+Move circuit objects selected by UUID between two single-instance sheets in a saved project.
 Keep symbol and pin UUIDs, references, units, and relative geometry.
 The same transaction updates matching footprint paths, sheet names and filenames, and renamed nets on the same-named PCB.
+When several projects in one folder place both sheets once, every one is checked and updated together, with the others listed in `shared_with`.
 Dry run is the default.
 Apply requires the dry run's `plan_revision` as `expected_plan_revision` and `kicad-cli` netlist and ERC checks.
 See [cross-sheet transfer](docs/CROSS_SHEET_TRANSFER.md).
@@ -965,6 +966,7 @@ Stage the selected objects, crossing wire cuts, and matching hierarchical ports 
 Requires `kicad-cli` to check the uncut project against the finished split.
 Dry run is the default; apply requires its exact `plan_revision`.
 Updates the linked project PCB in the same journaled transaction or refuses without writing.
+When several projects in one folder place both sheets once, every one is checked and updated together, with the others listed in `shared_with`.
 
 #### `import_sheet_pins`
 Scan the child sheet's hierarchical_labels and auto-generate matching pins on the parent sheet block, skipping names that already have a pin — the primary way pins get created.

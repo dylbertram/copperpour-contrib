@@ -29,16 +29,27 @@ more than one project with `ambiguous_target`. No argument is needed now:
   on that project's other sheets, when the saved files prove that it places this one.
   Otherwise it keeps free only this file's numbers, and `other_sheets_consulted` is
   empty. Without `project` it is still refused.
+- `move_schematic_objects_between_sheets` and `apply_schematic_split` now work when
+  several projects in one folder place both the source and destination sheets, each
+  exactly once (they used to return `plan_blocked`). Every project is checked with
+  `kicad-cli`, its symbol records and same-named PCB are updated in one transaction,
+  `affected_files` and `plan_revision` cover all of them, and the new `shared_with` lists
+  each other project with `project`, `source_sheet_instance`,
+  `destination_sheet_instance`, `path_mapping`, `pcb_present`, `pcb_path_mapping`,
+  `pcb_net_name_mapping` and `connectivity_impacts` (absent for one project). Moves stay
+  refused with `plan_blocked` when only one of the two sheets is placed by one of the
+  projects, any project places either sheet more than once, a moved part is not annotated
+  or shares its reference with an unselected symbol in any project, or projects in
+  different folders share a sheet.
 
 A sheet missing one project's records, as KiCad leaves it until that project is opened
 and saved, now returns `stale_target` where it returned `conflict`. Run
 `repair_instance_metadata`, then retry.
 
 These still return `conflict` for a shared sheet: adding, editing or deleting a sheet
-inside it, moving objects between sheets, and tools that read one project's hierarchy
-from it, such as `rename_schematic_net_label`. The message now says that more than one
-project places the sheet. Projects in different folders that share a sheet are refused
-as before.
+inside it, and tools that read one project's hierarchy from it, such as
+`rename_schematic_net_label`. The message now says that more than one project places the
+sheet. Projects in different folders that share a sheet are refused as before.
 
 A `conflict` returned because a candidate project's sheet hierarchy cannot be read now
 names that project's `.kicad_pro` in its message. Restore the project's schematics, then
