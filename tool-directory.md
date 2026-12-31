@@ -1642,6 +1642,11 @@ Other nets' fills and `.kicad_dru` rules are not evaluated.
 `coverage` is `partial`, with its `gaps`, when unfilled zones, unreadable items or approximated pads limit the answer, or when the plan adds copper on a board with copper text (`copper_text`, its extent left to DRC and counted in `not_checked`).
 Refuses a missing board or denied board or `.kicad_pro` read (`file_not_found`), a malformed board or `.kicad_pro` (`malformed_file`), a via size whose drill is not smaller than it or that is below the board's minimum drill, via diameter or annular width (`invalid_argument` when given, `plan_blocked` from the net class).
 
+#### `list_via_stitching_areas`
+List the via stitching and guard areas in which KiCad 11 generates the vias itself, live or saved (`board_source`); KiCad 10 has none.
+Gives each area's `uuid`, `name`, `locked`, `net`, `mode` (`stitch` or `guard`, with `guarded_net`), `layout` (`grid`, `staggered` or `poisson`) and grid `origin` in stitch mode, `pitch`, `via` (`size`, `drill`, `start_layer`, `end_layer`), `excluded_cells`, `excluded_positions`, its outline as `points` or `polygons` like `list_zones`, and `via_count`; `include_vias` adds `via_uuids`.
+`move_via`, `delete_via`, `set_via_positions`, `set_routing_net`, `delete_routing`, `transform_pcb_items` and `apply_copper`'s `remove` refuse a generated via with `plan_blocked`; `set_routing_net` and `delete_routing` leave it out of a selection by `nets` or `all` and count it in `generated_vias_left_out`.
+
 #### `plan_edge_stitching`
 Read-only: propose a fence of stitching vias of `net` (default `GND`) along the board edge, live or saved (`board_source`).
 The path is the board outline (Edge.Cuts lines, arcs, circles, rectangles, polygons and ellipses, the board's and footprints') moved inside by `inset_mm` (default: `min_copper_edge_clearance` plus the via radius plus 0.001 mm for arcs drawn as chords, rounded up to 0.01 mm; a smaller one is `invalid_argument`); a neck narrower than twice the inset splits it into loops, and cut-outs get no fence.

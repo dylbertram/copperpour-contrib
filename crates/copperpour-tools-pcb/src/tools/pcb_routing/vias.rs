@@ -5,6 +5,7 @@ use super::routing_zone_refill;
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::handler::ToolFailureCapture;
 use crate::mcp::protocol::CallToolResult;
+use crate::tools::pcb_board::{preflight_refusal_kind, preflight_refusal_result};
 use crate::tools::{
     BoardBinding, ToolContext, get_path, invalid_arg, require_f64, require_str,
     with_bound_board_ipc_classified,
@@ -183,7 +184,22 @@ pub(super) async fn handle_delete_via(
     };
     let board_ipc = board.clone();
     let uuid_ipc = uuid.clone();
-    let deleted = ipc!(ctx, args, |c| c.delete_via_verified(&board_ipc, &uuid_ipc));
+    let deleted = ipc!(ctx, args, |c| {
+        match c.delete_via_verified(&board_ipc, &uuid_ipc) {
+            Err(error) => match PreflightRefusal::from_error(&error).cloned() {
+                Some(refusal) => Ok(Err(refusal)),
+                None => Err(error),
+            },
+            deleted => deleted.map(Ok),
+        }
+    });
+    let deleted = match deleted {
+        Ok(deleted) => deleted,
+        Err(refusal) => {
+            let kind = preflight_refusal_kind("delete_via", &refusal, |_, name| name.to_string());
+            return Ok(preflight_refusal_result("via", &refusal, Some(kind)));
+        }
+    };
     let Some(via) = deleted else {
         return Ok(CallToolResult::error_kind(
             ToolErrorKind::StaleTarget {

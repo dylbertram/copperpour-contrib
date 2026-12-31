@@ -382,6 +382,7 @@ mod tests {
                     "refill_zones",
                     "plan_zone_stitching",
                     "plan_edge_stitching",
+                    "list_via_stitching_areas",
                 ],
             ),
             (

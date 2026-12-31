@@ -946,3 +946,8 @@ async fn live_routing_delete_and_restore() {
     let (relocked, _) = apply("set_routing_lock", json!({"locked": true, "nets": ["GND"]})).await;
     assert_eq!(relocked["changed_count"], 3, "{relocked}");
 }
+
+#[tokio::test]
+async fn vias_a_stitching_area_generated_are_not_deleted() {
+    Scene::keeps_generated_vias(TOOL, json!({})).await;
+}
