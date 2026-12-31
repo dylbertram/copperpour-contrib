@@ -903,6 +903,8 @@ mod tests {
         assert!(!text.contains("bom_hand_fitted"), "{text}");
         assert!(!path.exists());
         assert!(output.join("BOM-midpoints.csv").exists());
+        // It wrote the other files again, so none is an old one (#2052).
+        assert!(!text.contains("did not write"), "{text}");
     }
 
     /// #681: a hand-fitted list that cannot be written leaves a warning and
