@@ -19,8 +19,9 @@ only when that via had changed net.
 
 `route_trace` and `route_differential_pair` also test their tracks before writing. A
 track that would touch a pad, via, track or arc of another net is refused with
-`plan_blocked` and a `copper_check`, as `route_pad_to_pad` does. Contact with copper that
-has no net is not refused. Draw a path clear of the named copper, or remove it first. To
+`plan_blocked` and a `copper_check`, as `route_pad_to_pad` does. Contact with a via,
+track or arc that has no net is not refused; contact with a pad that has no net is
+refused in this release. Draw a path clear of the named copper, or remove it first. To
 write anyway, use `apply_copper` with `allow_copper_conflicts: true`.
 
 `repeat_layout` tests the routing it copies against the copper that stays, unless
