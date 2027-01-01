@@ -665,6 +665,28 @@ automatically. If KiCad crashed, first confirm that no schematic editor owns the
 file; reopening and closing the project cleanly is the preferred way to resolve
 the lock. Remove a confirmed stale lock manually only as a last resort.
 
+## A schematic write is blocked by KiCad's API server
+
+KiCad 11's `kicad-cli api-server` opens a schematic without creating
+`~<name>.kicad_sch.lck`, and its next save would overwrite a change made to the file.
+Before it changes an existing `.kicad_sch` file, Copperpour therefore asks the KiCad it is
+connected to which sheets it has open, and refuses with `conflict` if the file is one of
+them. Save and close the schematic there, or stop that server, then retry. New files and
+files outside the open schematic are written as usual.
+
+If KiCad 11 is running but does not answer within 2 seconds, because it is busy or frozen,
+Copperpour can't tell which sheets it holds. It then refuses every change to an existing
+schematic, including files KiCad may not have open. Wait until KiCad is done, or close or
+restart it, then retry. Copperpour takes the version from the configured `kicad-cli`. If
+that is KiCad 10, which always creates the lock file, or can't be run, the write goes
+ahead. If you have both versions installed and work in KiCad 10, set `kicad_cli` to KiCad
+10's, or a KiCad 10 that does not answer is taken for KiCad 11.
+
+Copperpour asks the address you configured or, without one, every KiCad it detects. It
+can't detect a server started on another socket (`kicad-cli api-server --socket`), and a
+write is then not refused. Give Copperpour that address, or stop the server before
+editing. `copperpour transaction recover` checks the lock file only.
+
 ## Transaction recovery is blocked by divergent content
 
 Multi-file schematic changes persist a `.copperpour-transaction-<id>.json`
