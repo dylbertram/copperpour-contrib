@@ -1015,6 +1015,46 @@ async fn a_scope_on_a_live_pad_less_footprint_is_refused() {
     );
 }
 
+/// `fields` takes the other keys out of each pad, read live or from the file,
+/// and changes nothing beside the pads. Left out, a pad has every key the
+/// schema offers.
+#[tokio::test]
+async fn fields_list_only_those_keys_of_each_pad() {
+    let schema = tools()
+        .into_iter()
+        .find(|tool| tool.name == "get_component_pads")
+        .unwrap()
+        .input_schema;
+    let mut offered: Vec<String> =
+        serde_json::from_value(schema["properties"]["fields"]["items"]["enum"].clone()).unwrap();
+    offered.sort();
+
+    let (kicad, _) = spawn_counting_kicad(&j1_board());
+    for (ctx, source) in [
+        (test_ctx(), "file"),
+        (ctx_talking_to(kicad.address().to_string()), "ipc"),
+    ] {
+        let mut arguments = json!({
+            "board": j1_board(), "reference": "J1", "pad_numbers": ["1", "2"]
+        });
+        let full = parsed(&handle_get_component_pads(&arguments, &ctx).await.unwrap());
+        for pad in full["pads"].as_array().unwrap() {
+            let keys: Vec<_> = pad.as_object().unwrap().keys().collect();
+            assert_eq!(keys, offered.iter().collect::<Vec<_>>(), "{pad}");
+        }
+
+        arguments["fields"] = json!(["net", "number"]);
+        let body = parsed(&handle_get_component_pads(&arguments, &ctx).await.unwrap());
+        assert_eq!(body["source"], source, "{body}");
+        let mut expected = full;
+        expected["pads"] = json!([
+            { "number": "1", "net": "VCC" },
+            { "number": "2", "net": "GND" }
+        ]);
+        assert_eq!(body, expected);
+    }
+}
+
 /// Each served refusal names its kind, field and reason without triggering
 /// issue capture. Only a number or a net no pad
 /// has needs the pads: a malformed option is refused before KiCad is asked.
