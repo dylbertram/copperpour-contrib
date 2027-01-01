@@ -279,8 +279,9 @@ fn an_update_that_would_erase_a_vias_teardrop_settings_is_not_sent() {
 }
 
 /// KiCad before 10.0.7 sends neither a via's free flag nor a pad's teardrop
-/// settings, so an update resets both. It goes through, and the client names
-/// what the board text shows was there (#2149).
+/// settings, fabrication property and zone connections, so an update resets
+/// them. It goes through, and the client names what the board text shows was
+/// there (#2149, #2193).
 #[test]
 fn an_update_names_the_settings_an_older_kicad_resets() {
     use kiapi::board::types as board;
@@ -289,10 +290,11 @@ fn an_update_names_the_settings_an_older_kicad_resets() {
             value: value.to_string(),
         })
     };
-    let r1 = |teardrop| {
+    let r1 = |teardrop, fab_property: board::PadFabricationProperty| {
         let pad = board::Pad {
             number: "2".to_string(),
             teardrop,
+            fab_property: fab_property as i32,
             ..Default::default()
         };
         let mut footprint = board::FootprintInstance {
@@ -327,6 +329,16 @@ fn an_update_names_the_settings_an_older_kicad_resets() {
         "{}\t(via (free yes) (uuid \"free\"))\n\t(via (uuid \"other\"))\n)\n",
         BOARD.trim_end().strip_suffix(')').unwrap()
     );
+    // Pad 1 of R1 has unused layers removed and no zone that keeps one.
+    let (pad_1, pad_2) = ("(uuid \"fb481b08", "(uuid \"80cbeaee");
+    assert!(text.contains(pad_1) && text.contains(pad_2));
+    let text = text
+        .replace(pad_1, &format!("(zone_layer_connections) {pad_1}"))
+        .replace(
+            pad_2,
+            &format!("(property pad_prop_bga) (zone_layer_connections \"In1.Cu\") {pad_2}"),
+        );
+    let unsent = board::PadFabricationProperty::PfpUnknown;
     let saved = |contents: &str| {
         reply_with(builders::pack_any(
             &kiapi::common::commands::SavedDocumentResponse {
@@ -353,19 +365,25 @@ fn an_update_names_the_settings_an_older_kicad_resets() {
 
     let named = notes(
         saved(&text),
-        vec![via("free", None), via("other", None), r1(None)],
+        vec![via("free", None), via("other", None), r1(None, unsent)],
         false,
     );
-    assert_eq!(named.len(), 2, "{named:?}");
+    assert_eq!(named.len(), 4, "{named:?}");
     assert!(named[0].starts_with("the free setting of via(s) free: "));
     assert!(named[1].starts_with("the teardrop settings of pad(s) R1 (2): "));
+    assert!(named[2].starts_with("the fabrication property of pad(s) R1 (2): "));
+    assert!(named[3].starts_with("the zone connections of pad(s) R1 (2): "));
+    // A pad built from a library brings the library's fabrication property.
+    let none = board::PadFabricationProperty::PfpNone;
+    let library = notes(saved(&text), vec![r1(None, none)], false);
+    assert_eq!(library, [named[1].clone(), named[3].clone()]);
     // KiCad kept nothing of a dropped commit, so nothing was reset.
     assert!(notes(saved(&text), vec![via("free", None)], true).is_empty());
     // KiCad 10.0.7 and later send the settings and take them back.
     let settings = Some(board::PadTeardropSettings::default());
-    let newer = vec![via("free", settings), r1(settings)];
+    let newer = vec![via("free", settings), r1(settings, none)];
     assert!(notes(saved(&text), newer, false).is_empty());
-    let unread = notes(saved("(kicad_sch)"), vec![r1(None)], false);
+    let unread = notes(saved("(kicad_sch)"), vec![r1(None, unsent)], false);
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert!(unread[0].contains("of R1 could not be checked"));
     let (server, _) = kicad_saving(saved("(kicad_sch)"));
